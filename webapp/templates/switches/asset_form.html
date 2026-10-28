@@ -108,12 +108,28 @@
                     <label class="form-check-label" for="is_active">Active</label>
                 </div>
 
-                {% if asset and asset.ssh_host_key %}
                 <div class="mb-3">
-                    <label class="form-label">Pinned SSH host key</label>
-                    <pre class="small bg-black text-light p-2 border border-secondary rounded mb-0" style="white-space: pre-wrap; word-break: break-all;">{{ asset.ssh_host_key }}</pre>
+                    <label class="form-label">SSH host key</label>
+                    {% if asset and asset.ssh_host_key %}
+                    <pre class="small bg-black text-light p-2 border border-secondary rounded mb-1" style="white-space: pre-wrap; word-break: break-all;">{{ asset.ssh_host_key }}</pre>
+                    {% else %}
+                    <div class="small text-muted mb-1">Not pinned.
+                        {% if not asset or asset.source != 'netsight' %}Locate skips this switch until a key is pinned.{% else %}Learned automatically on first contact (NetSight-sourced).{% endif %}</div>
+                    {% endif %}
+                    {% if is_super_admin %}
+                    <input type="text" class="form-control bg-dark text-light border-secondary font-monospace small"
+                           name="ssh_host_key" value="" placeholder="ssh-rsa AAAAB3Nza…  (paste to pin / replace)">
+                    <div class="form-text">Get it from a trusted machine: <code>ssh-keyscan -t rsa,ed25519 &lt;ip&gt;</code>, and check it against the switch console before pinning. Changing the IP or SSH port clears the pinned key.</div>
+                    {% if asset and asset.ssh_host_key %}
+                    <div class="form-check mt-1">
+                        <input class="form-check-input" type="checkbox" name="ssh_host_key_clear" value="1" id="hk-clear">
+                        <label class="form-check-label small" for="hk-clear">Clear the pinned key</label>
+                    </div>
+                    {% endif %}
+                    {% else %}
+                    <div class="form-text">Only a Super Admin can pin a host key. Changing the IP or SSH port clears it.</div>
+                    {% endif %}
                 </div>
-                {% endif %}
 
                 <div class="d-flex gap-2">
                     <button type="submit" class="btn btn-primary btn-sm"><i class="bi bi-save me-1"></i>Save</button>

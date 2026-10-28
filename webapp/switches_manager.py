@@ -513,6 +513,21 @@ def _parse_asset_form(domain, asset=None):
         values["credential_id"] = cred.id if cred else None
     else:
         values["credential_id"] = None
+    # Pinning a host key is what lets FlexEdge send a credential to a host, so
+    # only a Super Admin may set it (a Domain Admin could otherwise pin a key of
+    # a machine they control on a manual asset and collect the switch password).
+    from webapp.auth_roles import is_super_admin
+    from shared.switch_ssh_runner import normalise_host_key
+    raw_key = (f.get("ssh_host_key") or "").strip()
+    values["_host_key_clear"] = f.get("ssh_host_key_clear") == "1"
+    values["_host_key"] = None
+    if (raw_key or values["_host_key_clear"]) and not is_super_admin():
+        errors.append("Only a Super Admin can pin or clear an SSH host key.")
+    elif raw_key:
+        key = normalise_host_key(raw_key)
+        if not key:
+            errors.append("Host key must be '<type> <base64>', e.g. the ssh-rsa line from ssh-keyscan.")
+        values["_host_key"] = key or None
     return values, errors
 
 
@@ -542,7 +557,11 @@ def asset_new():
             for e in errors:
                 flash(e, "danger")
         else:
+            new_key = values.pop("_host_key")
+            values.pop("_host_key_clear")
             asset = SwitchAsset(domain_id=domain.id, source="manual", **values)
+            if new_key:
+                asset.ssh_host_key, asset.ssh_host_key_source = new_key, "super_admin"
             db.session.add(asset)
             db.session.commit()
             audit("switches", "asset.create", target=asset.ip,
@@ -577,6 +596,21 @@ def asset_edit(asset_id):
                 flash(e, "danger")
         else:
             before = f"{asset.ip} {asset.name!r} cred={asset.credential_id or 'default'}"
+            new_key, clear_key = values.pop("_host_key"), values.pop("_host_key_clear")
+            old_endpoint = (asset.ip, asset.ssh_port)
+            new_endpoint = ((asset.ip if asset.source == "netsight" else values["ip"]),
+                            values["ssh_port"])
+            from webapp.auth_roles import is_super_admin
+            if (new_endpoint != old_endpoint and not is_super_admin()
+                    and (asset.ssh_host_key or asset.source == "netsight")):
+                # Repointing a trusted switch (pinned key, or NetSight row that
+                # would be TOFU'd at the new endpoint) could route the switch
+                # credential to another host — Super Admin only.
+                flash("Only a Super Admin can change the IP or SSH port of a switch that has a "
+                      "pinned host key or is synced from NetSight.", "danger")
+                return render_template("switches/asset_form.html", domain=domain, asset=asset,
+                                       form=form, credentials=_domain_credentials(domain),
+                                       os_families=sa.OS_FAMILIES)
             if asset.source == "netsight":
                 # Identity fields belong to NetSight on synced rows.
                 for k in ("ssh_port", "credential_id", "is_active"):
@@ -586,10 +620,22 @@ def asset_edit(asset_id):
             else:
                 for k, v in values.items():
                     setattr(asset, k, v)
+            key_note = ""
+            if (asset.ip, asset.ssh_port) != old_endpoint and asset.ssh_host_key:
+                # A pinned key belongs to an endpoint: repointing the asset must
+                # not carry trust (and the credential) over to a different host.
+                asset.ssh_host_key, asset.ssh_host_key_source = "", ""
+                key_note = " host key cleared (endpoint changed)"
+            if clear_key:
+                asset.ssh_host_key, asset.ssh_host_key_source = "", ""
+                key_note = " host key cleared"
+            if new_key:
+                asset.ssh_host_key, asset.ssh_host_key_source = new_key, "super_admin"
+                key_note = " host key pinned"
             db.session.commit()
             audit("switches", "asset.update", target=asset.ip,
                   detail=f"was {before}; now {asset.name!r} ssh={asset.ssh_port} "
-                         f"cred={asset.credential_id or 'default'} active={asset.is_active}",
+                         f"cred={asset.credential_id or 'default'} active={asset.is_active}{key_note}",
                   domain_id=domain.id)
             flash(f"Switch {asset.ip} updated.", "success")
             return redirect(url_for(_ASSET_LIST))
@@ -848,7 +894,9 @@ def locate_host():
     from webapp.models import SwitchAsset
     from webapp.switch_assets import credential_for
     assets = SwitchAsset.query.filter_by(domain_id=domain.id, is_active=True).all()
-    ready = sum(1 for a in assets if credential_for(a) is not None and a.os_family == "exos")
+    ready = sum(1 for a in assets if credential_for(a) is not None and a.os_family == "exos"
+                and (a.source == "netsight"
+                     or (a.ssh_host_key and a.ssh_host_key_source == "super_admin")))
     form = {"mac": (request.args.get("mac") or (job or {}).get("mac") or "").strip(),
             "ip": (request.args.get("ip") or (job or {}).get("ip") or "").strip()}
     return render_template("switches/locate.html", domain=domain, job=job, report=report,

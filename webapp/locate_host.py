@@ -272,6 +272,17 @@ def start_locate(*, domain, mac: str, ip: str = "", user_email: str,
                     skipped.append({"ip": a.ip, "name": a.name,
                                     "reason": f"no driver for os_family {a.os_family or 'unknown'!r}"})
                     continue
+                # Trust-on-first-use only for switches whose IP comes from
+                # NetSight. A manual asset's IP is typed by a Domain Admin and
+                # could point at a host they control: TOFU-ing it would hand
+                # that host the switch credential. Such assets need a host key
+                # pinned by a Super Admin before they are ever contacted.
+                if a.source != "netsight" and not (a.ssh_host_key
+                                                   and a.ssh_host_key_source == "super_admin"):
+                    skipped.append({"ip": a.ip, "name": a.name,
+                                    "reason": "manual switch without a pinned SSH host key — "
+                                              "a Super Admin must pin it on the switch's edit page"})
+                    continue
                 switches.append({
                     "asset_id": a.id, "ip": a.ip, "name": a.name or a.ip,
                     "os_family": a.os_family, "ssh_port": a.ssh_port or 22,
@@ -317,8 +328,8 @@ def start_locate(*, domain, mac: str, ip: str = "", user_email: str,
             # TOFU: pin the learned host keys on the assets.
             for asset_id, key in learned.items():
                 a = db.session.get(SwitchAsset, asset_id)
-                if a is not None and not a.ssh_host_key:
-                    a.ssh_host_key = key
+                if a is not None and not a.ssh_host_key and a.source == "netsight":
+                    a.ssh_host_key, a.ssh_host_key_source = key, "tofu"
                     db.session.commit()
                     audit(AUDIT_FEATURE, "asset.hostkey_pinned", target=a.ip,
                           detail=f"{key.split(' ')[0]} learned on first contact (TOFU)",

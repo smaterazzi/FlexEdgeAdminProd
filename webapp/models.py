@@ -1086,7 +1086,11 @@ class SwitchAsset(db.Model):
     source = db.Column(db.String(16), default="manual", nullable=False)      # netsight | manual
     is_active = db.Column(db.Boolean, default=True, nullable=False)
     ssh_port = db.Column(db.Integer, default=22, nullable=False)
-    ssh_host_key = db.Column(db.Text, default="", nullable=False)            # "<keytype> <base64>", TOFU
+    ssh_host_key = db.Column(db.Text, default="", nullable=False)            # "<keytype> <base64>"
+    # Who pinned ssh_host_key: "tofu" (learned on first contact — NetSight rows
+    # only) | "super_admin" (pasted on the edit form) | "" (none / legacy).
+    # Manual rows are contacted only with a "super_admin" key.
+    ssh_host_key_source = db.Column(db.String(16), default="", nullable=False)
     credential_id = db.Column(db.Integer,
                               db.ForeignKey("switch_credentials.id", ondelete="SET NULL"),
                               nullable=True)                                 # NULL = Domain default

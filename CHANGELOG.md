@@ -6,6 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [2.2.0-dev] - 2026-04-29 → 2026-07-22
 
+### Switches — no trust-on-first-use for manually added switches (security review, 2026-10-28)
+
+An automated review of the release flagged a credential-exfiltration path: a Domain Admin could add a **manual** switch asset with any IP, and the first Locate would accept whatever SSH host key answered there and log in with the Domain's default switch credential — handing the password to a host of their choosing without ever seeing it in the UI. Fixed:
+
+- **Locate trusts on first use only NetSight-sourced switches** (their IP comes from Site Engine). A manual switch without a pinned key is skipped and listed with the reason; it is never contacted.
+- **Only a Super Admin can pin, replace or clear a host key** (new field on the switch edit form; paste the `ssh-keyscan` line and check it on the switch console). Domain Admins get a refusal.
+- **Changing a switch's IP or SSH port clears its pinned key**, so trust never follows an asset to a new endpoint — and on a NetSight switch or any switch with a pinned key that change is **Super Admin only** (a Domain Admin repointing a NetSight row to a forwarded port would otherwise get it TOFU'd at the new endpoint).
+- **Key origin is recorded** (`switch_assets.ssh_host_key_source`: `tofu` | `super_admin`). Manual switches are contacted only with a `super_admin` key; a boot migration drops TOFU-learned keys left on manual switches by the previous release and tags NetSight keys `tofu`.
+- The Locate page's "N of M can be queried" count follows the same rule. Tests: +1 route test (pinning refused for a Domain Admin, malformed key refused, cleared on IP and on port change); the locate job test includes a manual unpinned asset and a manual asset with a TOFU-learned key and asserts both are skipped and never called; + endpoint-guard and migration tests (206 total).
+
 ### Switch drivers — EXOS parsers verified against real lab output (2026-10-28)
 
 The EXOS / Switch Engine parsers were written before any switch was reachable, against hand-written fixtures. They are now pinned against **verbatim output from two lab ExtremeXOS 30.7.2.1 switches** — an X440G2-24p-10G4 access switch (PoE; every runner command id) and an X460G2-48x-10G4 core (no PoE; the first-phase commands) — captured through the production SSH runner. Fixed against the real layouts in [shared/switch_drivers/exos.py](shared/switch_drivers/exos.py):

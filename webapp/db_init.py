@@ -238,6 +238,35 @@ def _migrate_post_create(db, app):
             db.session.rollback()
             log.error("Failed to add tenants.flexedge_source_ip: %s", exc)
 
+    # switch_assets.ssh_host_key_source (security review 2026-10-28). Keys on
+    # MANUAL assets that were learned by TOFU before the fix are untrusted —
+    # the asset's IP was typed by a Domain Admin — so they are dropped and the
+    # asset waits for a Super Admin to pin one. Keys on NetSight rows are
+    # marked "tofu". Idempotent: runs every boot, touches nothing once clean.
+    cols = _sqlite_columns(db, "switch_assets")
+    if cols:
+        try:
+            if "ssh_host_key_source" not in cols:
+                log.info("Adding switch_assets.ssh_host_key_source column")
+                db.session.execute(db.text(
+                    "ALTER TABLE switch_assets ADD COLUMN ssh_host_key_source "
+                    "VARCHAR(16) NOT NULL DEFAULT ''"))
+            dropped = db.session.execute(db.text(
+                "UPDATE switch_assets SET ssh_host_key = '', ssh_host_key_source = '' "
+                "WHERE source != 'netsight' AND ssh_host_key != '' "
+                "AND ssh_host_key_source != 'super_admin'")).rowcount or 0
+            db.session.execute(db.text(
+                "UPDATE switch_assets SET ssh_host_key_source = 'tofu' "
+                "WHERE source = 'netsight' AND ssh_host_key != '' AND ssh_host_key_source = ''"))
+            db.session.commit()
+            if dropped:
+                log.warning("Dropped %d TOFU-learned host key(s) on manual switch assets — "
+                            "a Super Admin must re-pin them before Locate contacts those switches",
+                            dropped)
+        except Exception as exc:
+            db.session.rollback()
+            log.error("switch_assets host-key migration failed: %s", exc)
+
     # Add dhcp_reservations.source if missing (FortiGate-migration origin tag)
     cols = _sqlite_columns(db, "dhcp_reservations")
     if cols and "source" not in cols:
