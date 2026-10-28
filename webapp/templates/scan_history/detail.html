@@ -134,7 +134,7 @@
   </div>
 
   <div class="table-responsive">
-    <table class="table table-sm table-hover mb-0 align-middle managed-table" data-no-sort data-no-search" id="hosts-table">
+    <table class="table table-sm table-hover mb-0 align-middle managed-table" data-no-sort data-no-search id="hosts-table">
       <thead>
         <tr class="small">
           <th class="sortable" data-sort-key="ip"     data-sort-type="ip">IP <span class="sort-indicator"></span></th>
@@ -144,6 +144,7 @@
           <th class="sortable" data-sort-key="host"   data-sort-type="text">Hostname <span class="sort-indicator"></span></th>
           <th class="sortable" data-sort-key="open"   data-sort-type="number">Open ports <span class="sort-indicator"></span></th>
           <th class="sortable text-muted" data-sort-key="closed" data-sort-type="number">Closed <span class="sort-indicator"></span></th>
+          <th data-no-sort data-no-export></th>
         </tr>
       </thead>
       <tbody>
@@ -223,10 +224,24 @@
               —
             {% endif %}
           </td>
+          <td class="text-end text-nowrap">
+            {% if h.mac %}
+            <form method="POST" action="{{ url_for('switches.locate_host_start') }}" class="d-inline">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+              <input type="hidden" name="mac" value="{{ h.mac }}">
+              <input type="hidden" name="ip" value="{{ h.ip }}">
+              <input type="hidden" name="scan_record_id" value="{{ scan.id }}">
+              <button class="btn btn-sm btn-outline-success js-locate"
+                      title="Locate this host on a switch port (queries the Domain's switch assets over SSH)">
+                <i class="bi bi-geo-alt"></i> Locate
+              </button>
+            </form>
+            {% endif %}
+          </td>
         </tr>
         {% endfor %}
         {% if not hosts %}
-        <tr id="empty-row"><td colspan="7" class="text-center text-muted py-3">No host results stored.</td></tr>
+        <tr id="empty-row"><td colspan="8" class="text-center text-muted py-3">No host results stored.</td></tr>
         {% endif %}
       </tbody>
     </table>

@@ -1,0 +1,125 @@
+{% extends "base.html" %}
+{% block title %}Switch assets{% endblock %}
+
+{% block content %}
+<div class="p-4">
+    <div class="d-flex justify-content-between align-items-center mb-1">
+        <h4 class="mb-0"><i class="bi bi-hdd-rack"></i> Switch assets</h4>
+        <div class="d-flex align-items-center gap-2">
+            <a href="{{ url_for('switches.switches_list') }}" class="btn btn-sm btn-outline-secondary">
+                <i class="bi bi-arrow-left"></i> Switches
+            </a>
+            <a href="{{ url_for('switches.credentials_list') }}" class="btn btn-sm btn-outline-warning"
+               title="SSH credentials used to log in to the switches of this Domain.">
+                <i class="bi bi-key"></i> Credentials
+            </a>
+            <form method="POST" action="{{ url_for('switches.assets_sync') }}" class="d-inline">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                <button type="submit" class="btn btn-sm btn-outline-info"
+                        title="Upsert every switch NetSight manages for this Domain.">
+                    <i class="bi bi-arrow-repeat"></i> Sync from NetSight
+                </button>
+            </form>
+            <a href="{{ url_for('switches.asset_new') }}" class="btn btn-sm btn-primary">
+                <i class="bi bi-plus-lg"></i> Add switch
+            </a>
+        </div>
+    </div>
+
+    <div class="text-muted small mb-3">
+      <i class="bi bi-funnel"></i>
+      Switches FlexEdge knows about in
+      <strong>{{ domain.display_name if domain else '—' }}</strong> —
+      synced from NetSight (<span class="badge bg-info text-dark">netsight</span>) or added by hand
+      (<span class="badge bg-secondary">manual</span>). Switches NetSight stops reporting are kept but marked inactive.
+      {% if default_cred %}
+      Domain default credential: <strong>{{ default_cred.name }}</strong> ({{ default_cred.username }}).
+      {% else %}
+      <span class="text-warning">No Domain default credential yet</span> — add one under Credentials.
+      {% endif %}
+    </div>
+
+    {% with messages = get_flashed_messages(with_categories=true) %}
+    {% for category, msg in messages %}
+    <div class="alert alert-{{ category }} alert-dismissible fade show" role="alert">
+        {{ msg }}
+        <button type="button" class="btn-close" data-bs-dismiss="alert"></button>
+    </div>
+    {% endfor %}
+    {% endwith %}
+
+    {% if not rows %}
+    <div class="alert alert-secondary">No switch assets yet. Sync from NetSight or add one manually.</div>
+    {% else %}
+    <div class="table-responsive">
+        <table class="table table-sm table-dark table-hover align-middle managed-table"
+               id="switch-assets-table" data-export-name="switch-assets">
+            <thead>
+                <tr>
+                    <th data-sort-type="ip">IP</th>
+                    <th>Name</th>
+                    <th>Vendor</th>
+                    <th>Model</th>
+                    <th>OS</th>
+                    <th>Firmware</th>
+                    <th>Serial</th>
+                    <th data-sort-type="num">Ports</th>
+                    <th>Site</th>
+                    <th>Source</th>
+                    <th>Active</th>
+                    <th>Credential</th>
+                    <th data-sort-type="date">Last seen</th>
+                    <th data-no-sort data-no-export></th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for r in rows %}{% set a = r.asset %}
+                <tr class="{{ '' if a.is_active else 'text-muted' }}">
+                    <td><a href="{{ url_for('switches.switch_detail', ip=a.ip) }}"><code>{{ a.ip }}</code></a>
+                        {% if a.ssh_port != 22 %}<span class="small text-muted">:{{ a.ssh_port }}</span>{% endif %}</td>
+                    <td>{{ a.name or '—' }}</td>
+                    <td>{{ a.vendor }}</td>
+                    <td class="small">{{ a.model or '' }}</td>
+                    <td><span class="badge {{ 'bg-secondary' if a.os_family == 'unknown' else 'bg-primary' }}">{{ a.os_family }}</span></td>
+                    <td class="small">{{ a.firmware or '' }}</td>
+                    <td class="small"><code>{{ a.serial or '' }}</code></td>
+                    <td>{{ a.port_count if a.port_count is not none else '' }}</td>
+                    <td class="small">{{ a.site or '' }}</td>
+                    <td data-export-value="{{ a.source }}">
+                        {% if a.source == 'netsight' %}<span class="badge bg-info text-dark">netsight</span>
+                        {% else %}<span class="badge bg-secondary">manual</span>{% endif %}
+                    </td>
+                    <td data-export-value="{{ 'yes' if a.is_active else 'no' }}">
+                        {% if a.is_active %}<span class="badge bg-success">active</span>
+                        {% else %}<span class="badge bg-danger">inactive</span>{% endif %}
+                    </td>
+                    <td class="small">{{ r.cred_label }}</td>
+                    <td class="small" data-sort-value="{{ a.last_seen_at.isoformat() if a.last_seen_at else '' }}">
+                        {{ a.last_seen_at.strftime('%Y-%m-%d %H:%M') if a.last_seen_at else '—' }}</td>
+                    <td class="text-end text-nowrap">
+                        <a href="{{ url_for('switches.asset_edit', asset_id=a.id) }}"
+                           class="btn btn-sm btn-outline-light" title="Edit"><i class="bi bi-pencil"></i></a>
+                        <form method="POST" action="{{ url_for('switches.asset_delete', asset_id=a.id) }}"
+                              class="d-inline" data-confirm="Remove this switch from FlexEdge? Its pinned host key and credential binding are lost.">
+                            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                            <button type="submit" class="btn btn-sm btn-outline-danger" title="Delete">
+                                <i class="bi bi-trash"></i>
+                            </button>
+                        </form>
+                    </td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+    <div class="text-muted small">{{ rows|length }} switch{{ '' if rows|length == 1 else 'es' }}</div>
+    {% endif %}
+</div>
+<script>
+document.querySelectorAll("form[data-confirm]").forEach(function (f) {
+    f.addEventListener("submit", function (ev) {
+        if (!window.confirm(f.dataset.confirm)) { ev.preventDefault(); }
+    });
+});
+</script>
+{% endblock %}

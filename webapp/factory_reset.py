@@ -48,8 +48,8 @@ from webapp.models import (
     EngineScanHost, EngineScanRecord, EngineSginfoCollection,
     EngineTerminalSession, FeatureBypassSetting, ManagedCertificate,
     OptimizationSubmission, PendingChange, PlatformLog,
-    SmcObject, Tenant, TLSActivityLog, TLSDeployment, TLSDeploymentLog,
-    User, UserDomainAccess,
+    SmcObject, SwitchAsset, SwitchCredential, Tenant, TLSActivityLog,
+    TLSDeployment, TLSDeploymentLog, User, UserDomainAccess,
 )
 
 log = logging.getLogger(__name__)
@@ -230,6 +230,9 @@ _WIPE_ORDER: list[tuple[str, type[db.Model]]] = [
     ("optimization_submissions", OptimizationSubmission),
     # Feature toggles per user
     ("feature_bypass_settings", FeatureBypassSetting),
+    # Switch inventory — assets reference credentials (SET NULL), so assets first
+    ("switch_assets", SwitchAsset),
+    ("switch_credentials", SwitchCredential),
     # Logs (legacy + unified)
     ("dhcp_activity_logs", DhcpActivityLog),
     ("tls_activity_logs", TLSActivityLog),

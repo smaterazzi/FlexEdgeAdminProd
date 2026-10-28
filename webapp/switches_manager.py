@@ -367,3 +367,528 @@ def vlan_check_link_delete(link_id):
     audit("netsight", "link.unmap", target=target, detail=detail, status="warning")
     flash(f"Link removed: {target} ↔ {detail}.", "success")
     return redirect(url_for("switches.vlan_check"))
+
+
+# ── Switch assets + credentials (Locate-host workstream A) ───────────────
+#
+# Domain-scoped CRUD over `switch_assets` / `switch_credentials`
+# (webapp/switch_assets.py). Every lookup filters on the active Domain; a
+# row from another Domain reads as "not found" so existence never leaks.
+# Passwords are write-only: the forms never render them.
+
+_ASSET_LIST = "switches.assets_list"
+_CRED_LIST = "switches.credentials_list"
+
+
+def _asset_for_domain(asset_id: int):
+    from shared.db import db
+    from webapp.models import SwitchAsset
+    domain = _current_domain()
+    row = db.session.get(SwitchAsset, asset_id) if domain is not None else None
+    if row is None or row.domain_id != domain.id:
+        return None
+    return row
+
+
+def _credential_for_domain(cred_id: int):
+    from shared.db import db
+    from webapp.models import SwitchCredential
+    domain = _current_domain()
+    row = db.session.get(SwitchCredential, cred_id) if domain is not None else None
+    if row is None or row.domain_id != domain.id:
+        return None
+    return row
+
+
+def _domain_credentials(domain):
+    from webapp.models import SwitchCredential
+    return (SwitchCredential.query.filter_by(domain_id=domain.id)
+            .order_by(SwitchCredential.is_default.desc(), SwitchCredential.name).all())
+
+
+def _no_domain_redirect():
+    flash("No Domain selected — pick a profile first.", "warning")
+    return redirect(url_for("select_profile"))
+
+
+@switches_bp.route("/assets")
+@domain_admin_required
+def assets_list():
+    from webapp import switch_assets as sa
+    from webapp.models import SwitchAsset
+
+    domain = _current_domain()
+    if domain is None:
+        return _no_domain_redirect()
+    assets = (SwitchAsset.query.filter_by(domain_id=domain.id)
+              .order_by(SwitchAsset.is_active.desc(), SwitchAsset.ip).all())
+    default_cred = sa.default_credential(domain.id)
+    rows = []
+    for a in assets:
+        if a.credential is not None and a.credential.domain_id == domain.id:
+            cred_label = a.credential.name
+        elif default_cred is not None:
+            cred_label = "Domain default"
+        else:
+            cred_label = "none"
+        rows.append({"asset": a, "cred_label": cred_label})
+    return render_template("switches/assets.html", domain=domain, rows=rows,
+                           default_cred=default_cred)
+
+
+@switches_bp.route("/assets/sync", methods=["POST"])
+@domain_admin_required
+def assets_sync():
+    from webapp import switch_assets as sa
+    from webapp.netsight_objects import NetSightUnavailable
+
+    domain = _current_domain()
+    if domain is None:
+        return _no_domain_redirect()
+    try:
+        summary = sa.sync_from_netsight(domain)
+    except NetSightUnavailable as exc:
+        flash(f"NetSight unavailable: {exc.reason or exc}", "danger")
+        return redirect(url_for(_ASSET_LIST))
+    except Exception as exc:  # noqa: BLE001
+        log.exception("switch asset sync failed for %s", domain.slug)
+        flash(f"Sync failed: {str(exc)[:300]}", "danger")
+        return redirect(url_for(_ASSET_LIST))
+    flash("Synced from NetSight: %s added, %s updated, %s unchanged, %s deactivated." % (
+        summary["added"], summary["updated"], summary["unchanged"], summary["deactivated"]),
+        "success")
+    return redirect(url_for(_ASSET_LIST))
+
+
+def _asset_form_defaults(asset=None) -> dict:
+    return {
+        "ip": asset.ip if asset else "",
+        "name": asset.name if asset else "",
+        "vendor": asset.vendor if asset else "extreme",
+        "model": asset.model if asset else "",
+        "os_family": asset.os_family if asset else "unknown",
+        "ssh_port": str(asset.ssh_port if asset else 22),
+        "credential_id": str(asset.credential_id or "") if asset else "",
+        "is_active": asset.is_active if asset else True,
+    }
+
+
+def _parse_asset_form(domain, asset=None):
+    """Validate the manual-asset form. Returns (values, errors)."""
+    from webapp import switch_assets as sa
+    from webapp.models import SwitchAsset
+
+    f = request.form
+    values = {k: (f.get(k) or "").strip() for k in
+              ("ip", "name", "vendor", "model", "os_family", "ssh_port", "credential_id")}
+    values["is_active"] = f.get("is_active") == "1"
+    errors = []
+    try:
+        values["ip"] = str(ipaddress.ip_address(values["ip"]))
+    except ValueError:
+        errors.append("IP must be a valid IPv4 or IPv6 address.")
+    if values["ip"] and not errors:
+        clash = SwitchAsset.query.filter_by(domain_id=domain.id, ip=values["ip"]).first()
+        if clash is not None and (asset is None or clash.id != asset.id):
+            errors.append(f"A switch with IP {values['ip']} already exists in this Domain.")
+    if values["os_family"] not in sa.OS_FAMILIES:
+        errors.append("Unknown OS family.")
+    values["vendor"] = values["vendor"][:32] or "unknown"
+    values["name"] = values["name"][:255]
+    values["model"] = values["model"][:128]
+    try:
+        port = int(values["ssh_port"] or 22)
+        if not 1 <= port <= 65535:
+            raise ValueError
+        values["ssh_port"] = port
+    except ValueError:
+        errors.append("SSH port must be between 1 and 65535.")
+    if values["credential_id"]:
+        try:
+            cred = _credential_for_domain(int(values["credential_id"]))
+        except ValueError:
+            cred = None
+        if cred is None:
+            errors.append("Pick a credential of this Domain (or leave it on the Domain default).")
+        values["credential_id"] = cred.id if cred else None
+    else:
+        values["credential_id"] = None
+    return values, errors
+
+
+def _asset_form_from_values(form, values) -> dict:
+    out = dict(form)
+    for k, v in values.items():
+        out[k] = v if k == "is_active" else ("" if v is None else str(v))
+    return out
+
+
+@switches_bp.route("/assets/new", methods=["GET", "POST"])
+@domain_admin_required
+def asset_new():
+    from shared.db import db
+    from shared.logging import audit
+    from webapp import switch_assets as sa
+    from webapp.models import SwitchAsset
+
+    domain = _current_domain()
+    if domain is None:
+        return _no_domain_redirect()
+    form = _asset_form_defaults()
+    if request.method == "POST":
+        values, errors = _parse_asset_form(domain)
+        form = _asset_form_from_values(form, values)
+        if errors:
+            for e in errors:
+                flash(e, "danger")
+        else:
+            asset = SwitchAsset(domain_id=domain.id, source="manual", **values)
+            db.session.add(asset)
+            db.session.commit()
+            audit("switches", "asset.create", target=asset.ip,
+                  detail=f"{asset.name or '-'} {asset.vendor}/{asset.os_family} ssh={asset.ssh_port} "
+                         f"credential={asset.credential_id or 'default'}", domain_id=domain.id)
+            flash(f"Switch {asset.ip} added.", "success")
+            return redirect(url_for(_ASSET_LIST))
+    return render_template("switches/asset_form.html", domain=domain, asset=None, form=form,
+                           credentials=_domain_credentials(domain), os_families=sa.OS_FAMILIES)
+
+
+@switches_bp.route("/assets/<int:asset_id>/edit", methods=["GET", "POST"])
+@domain_admin_required
+def asset_edit(asset_id):
+    from shared.db import db
+    from shared.logging import audit
+    from webapp import switch_assets as sa
+
+    domain = _current_domain()
+    if domain is None:
+        return _no_domain_redirect()
+    asset = _asset_for_domain(asset_id)
+    if asset is None:
+        flash("Switch not found.", "secondary")
+        return redirect(url_for(_ASSET_LIST))
+    form = _asset_form_defaults(asset)
+    if request.method == "POST":
+        values, errors = _parse_asset_form(domain, asset)
+        form = _asset_form_from_values(form, values)
+        if errors:
+            for e in errors:
+                flash(e, "danger")
+        else:
+            before = f"{asset.ip} {asset.name!r} cred={asset.credential_id or 'default'}"
+            if asset.source == "netsight":
+                # Identity fields belong to NetSight on synced rows.
+                for k in ("ssh_port", "credential_id", "is_active"):
+                    setattr(asset, k, values[k])
+                if values["os_family"] != "unknown":
+                    asset.os_family = values["os_family"]
+            else:
+                for k, v in values.items():
+                    setattr(asset, k, v)
+            db.session.commit()
+            audit("switches", "asset.update", target=asset.ip,
+                  detail=f"was {before}; now {asset.name!r} ssh={asset.ssh_port} "
+                         f"cred={asset.credential_id or 'default'} active={asset.is_active}",
+                  domain_id=domain.id)
+            flash(f"Switch {asset.ip} updated.", "success")
+            return redirect(url_for(_ASSET_LIST))
+    return render_template("switches/asset_form.html", domain=domain, asset=asset, form=form,
+                           credentials=_domain_credentials(domain), os_families=sa.OS_FAMILIES)
+
+
+@switches_bp.route("/assets/<int:asset_id>/delete", methods=["POST"])
+@domain_admin_required
+def asset_delete(asset_id):
+    from shared.db import db
+    from shared.logging import audit
+
+    domain = _current_domain()
+    if domain is None:
+        return _no_domain_redirect()
+    asset = _asset_for_domain(asset_id)
+    if asset is None:
+        flash("Switch not found.", "secondary")
+        return redirect(url_for(_ASSET_LIST))
+    target, detail = asset.ip, f"{asset.name or '-'} ({asset.source})"
+    db.session.delete(asset)
+    db.session.commit()
+    audit("switches", "asset.delete", target=target, detail=detail, status="warning",
+          domain_id=domain.id)
+    flash(f"Switch {target} removed.", "success")
+    return redirect(url_for(_ASSET_LIST))
+
+
+# ── Credentials ──────────────────────────────────────────────────────────
+
+@switches_bp.route("/credentials")
+@domain_admin_required
+def credentials_list():
+    from webapp.models import SwitchAsset
+
+    domain = _current_domain()
+    if domain is None:
+        return _no_domain_redirect()
+    creds = _domain_credentials(domain)
+    usage = {}
+    for a in SwitchAsset.query.filter_by(domain_id=domain.id).all():
+        if a.credential_id:
+            usage[a.credential_id] = usage.get(a.credential_id, 0) + 1
+    return render_template("switches/credentials.html", domain=domain, credentials=creds,
+                           usage=usage)
+
+
+def _cred_form_defaults(cred=None) -> dict:
+    return {
+        "name": cred.name if cred else "",
+        "username": cred.username if cred else "",
+        "os_family": cred.os_family if cred else "",
+        "notes": cred.notes if cred else "",
+        "is_default": cred.is_default if cred else False,
+    }
+
+
+def _parse_cred_form(domain, cred=None):
+    """Validate the credential form. Returns (values, password, errors).
+    The password is never echoed back into the form."""
+    from webapp import switch_assets as sa
+    from webapp.models import SwitchCredential
+
+    f = request.form
+    values = {k: (f.get(k) or "").strip() for k in ("name", "username", "os_family", "notes")}
+    values["name"], values["username"] = values["name"][:64], values["username"][:64]
+    values["is_default"] = f.get("is_default") == "1"
+    password = f.get("password") or ""
+    errors = []
+    if not values["name"]:
+        errors.append("Name is required.")
+    if not values["username"]:
+        errors.append("Username is required.")
+    if values["os_family"] and values["os_family"] not in sa.OS_FAMILIES:
+        errors.append("Unknown OS family.")
+    # An empty password is allowed: EXOS's built-in read-only `user` account
+    # has none. On edit, blank means "keep"; tick `clear_password` to blank it.
+    if cred is not None and not password and f.get("clear_password") == "1":
+        values["password_set"] = True        # explicit "no password" on edit
+    else:
+        values["password_set"] = cred is None or bool(password)
+    if values["name"]:
+        clash = SwitchCredential.query.filter_by(domain_id=domain.id, name=values["name"]).first()
+        if clash is not None and (cred is None or clash.id != cred.id):
+            errors.append(f"A credential named '{values['name']}' already exists in this Domain.")
+    return values, password, errors
+
+
+def _set_default(domain, cred):
+    """Make `cred` the Domain's only default (enforced in code, not DB)."""
+    from webapp.models import SwitchCredential
+    for other in SwitchCredential.query.filter_by(domain_id=domain.id, is_default=True).all():
+        if other.id != cred.id:
+            other.is_default = False
+    cred.is_default = True
+
+
+@switches_bp.route("/credentials/new", methods=["GET", "POST"])
+@domain_admin_required
+def credential_new():
+    from shared.db import db
+    from shared.logging import audit
+    from webapp import switch_assets as sa
+    from webapp.models import SwitchCredential
+
+    domain = _current_domain()
+    if domain is None:
+        return _no_domain_redirect()
+    form = _cred_form_defaults()
+    if request.method == "POST":
+        values, password, errors = _parse_cred_form(domain)
+        form = {**form, **values}
+        if errors:
+            for e in errors:
+                flash(e, "danger")
+        else:
+            cred = SwitchCredential(domain_id=domain.id, name=values["name"],
+                                    username=values["username"], os_family=values["os_family"],
+                                    notes=values["notes"], created_by_id=_user_id())
+            cred.password = password
+            db.session.add(cred)
+            db.session.flush()
+            if values["is_default"] or sa.default_credential(domain.id) is None:
+                _set_default(domain, cred)
+            db.session.commit()
+            audit("switches", "credential.create", target=cred.name,
+                  detail=f"user={cred.username} os={cred.os_family or '-'} default={cred.is_default}",
+                  domain_id=domain.id)
+            flash(f"Credential '{cred.name}' created.", "success")
+            return redirect(url_for(_CRED_LIST))
+    return render_template("switches/credential_form.html", domain=domain, cred=None, form=form,
+                           os_families=sa.OS_FAMILIES)
+
+
+@switches_bp.route("/credentials/<int:cred_id>/edit", methods=["GET", "POST"])
+@domain_admin_required
+def credential_edit(cred_id):
+    from shared.db import db
+    from shared.logging import audit
+    from webapp import switch_assets as sa
+
+    domain = _current_domain()
+    if domain is None:
+        return _no_domain_redirect()
+    cred = _credential_for_domain(cred_id)
+    if cred is None:
+        flash("Credential not found.", "secondary")
+        return redirect(url_for(_CRED_LIST))
+    form = _cred_form_defaults(cred)
+    if request.method == "POST":
+        values, password, errors = _parse_cred_form(domain, cred)
+        form = {**form, **values}
+        if errors:
+            for e in errors:
+                flash(e, "danger")
+        else:
+            cred.name, cred.username = values["name"], values["username"]
+            cred.os_family, cred.notes = values["os_family"], values["notes"]
+            if values["password_set"]:
+                cred.password = password
+            if values["is_default"]:
+                _set_default(domain, cred)
+            db.session.commit()
+            audit("switches", "credential.update", target=cred.name,
+                  detail=f"user={cred.username} os={cred.os_family or '-'} "
+                         f"default={cred.is_default}{' password changed' if values['password_set'] else ''}",
+                  domain_id=domain.id)
+            flash(f"Credential '{cred.name}' updated.", "success")
+            return redirect(url_for(_CRED_LIST))
+    return render_template("switches/credential_form.html", domain=domain, cred=cred, form=form,
+                           os_families=sa.OS_FAMILIES)
+
+
+@switches_bp.route("/credentials/<int:cred_id>/delete", methods=["POST"])
+@domain_admin_required
+def credential_delete(cred_id):
+    from shared.db import db
+    from shared.logging import audit
+    from webapp.models import SwitchAsset
+
+    domain = _current_domain()
+    if domain is None:
+        return _no_domain_redirect()
+    cred = _credential_for_domain(cred_id)
+    if cred is None:
+        flash("Credential not found.", "secondary")
+        return redirect(url_for(_CRED_LIST))
+    name = cred.name
+    unbound = 0
+    for a in SwitchAsset.query.filter_by(domain_id=domain.id, credential_id=cred.id).all():
+        a.credential_id = None   # falls back to the Domain default
+        unbound += 1
+    db.session.delete(cred)
+    db.session.commit()
+    audit("switches", "credential.delete", target=name,
+          detail=f"{unbound} switch(es) reverted to the Domain default", status="warning",
+          domain_id=domain.id)
+    flash(f"Credential '{name}' deleted"
+          + (f"; {unbound} switch(es) now use the Domain default." if unbound else "."), "success")
+    return redirect(url_for(_CRED_LIST))
+
+
+@switches_bp.route("/credentials/<int:cred_id>/make-default", methods=["POST"])
+@domain_admin_required
+def credential_make_default(cred_id):
+    from shared.db import db
+    from shared.logging import audit
+
+    domain = _current_domain()
+    if domain is None:
+        return _no_domain_redirect()
+    cred = _credential_for_domain(cred_id)
+    if cred is None:
+        flash("Credential not found.", "secondary")
+        return redirect(url_for(_CRED_LIST))
+    _set_default(domain, cred)
+    db.session.commit()
+    audit("switches", "credential.default", target=cred.name, domain_id=domain.id)
+    flash(f"'{cred.name}' is now the Domain default credential.", "success")
+    return redirect(url_for(_CRED_LIST))
+
+
+# ── Locate host on switch port (Locate-host workstream D) ────────────────
+
+@switches_bp.route("/locate")
+@domain_admin_required
+def locate_host():
+    """Form (MAC + optional IP). `?job=<id>` renders the watcher while the
+    job runs and the result cards once it is done (the in-memory report
+    is consumed on that render — reload after that and it is gone)."""
+    from webapp import locate_host as lh
+
+    domain = _current_domain()
+    if domain is None:
+        return render_template("switches/locate.html", domain=None, job=None, report=None,
+                               form={"mac": "", "ip": ""}, assets_ready=0, assets_total=0,
+                               unavailable={"kind": "no_domain",
+                                            "reason": "No Domain selected — pick a profile first."})
+
+    job, report = None, None
+    job_id = (request.args.get("job") or "").strip()
+    if job_id:
+        job = lh.get_status(job_id, user_email=_user_email())
+        if job is None:
+            flash("That locate run is no longer available (results are kept for 15 minutes).",
+                  "secondary")
+            return redirect(url_for("switches.locate_host"))
+        if job["state"] == "done":
+            report = lh.consume_report(job_id, user_email=_user_email())
+        elif job["state"] == "failed":
+            flash(f"Locate failed: {job.get('error')}", "danger")
+            return redirect(url_for("switches.locate_host", mac=job.get("mac", ""),
+                                    ip=job.get("ip", "")))
+
+    from webapp.models import SwitchAsset
+    from webapp.switch_assets import credential_for
+    assets = SwitchAsset.query.filter_by(domain_id=domain.id, is_active=True).all()
+    ready = sum(1 for a in assets if credential_for(a) is not None and a.os_family == "exos")
+    form = {"mac": (request.args.get("mac") or (job or {}).get("mac") or "").strip(),
+            "ip": (request.args.get("ip") or (job or {}).get("ip") or "").strip()}
+    return render_template("switches/locate.html", domain=domain, job=job, report=report,
+                           form=form, assets_ready=ready, assets_total=len(assets),
+                           unavailable=None)
+
+
+@switches_bp.route("/locate", methods=["POST"])
+@domain_admin_required
+def locate_host_start():
+    from webapp import locate_host as lh
+
+    domain = _current_domain()
+    if domain is None:
+        return redirect(url_for("switches.locate_host"))
+    mac = (request.form.get("mac") or "").strip()
+    ip = (request.form.get("ip") or "").strip()
+    if ip and not _is_ipv4(ip):
+        flash(f"{ip!r} is not an IPv4 address.", "danger")
+        return redirect(url_for("switches.locate_host", mac=mac))
+    scan_record_id = None
+    raw = (request.form.get("scan_record_id") or "").strip()
+    if raw.isdigit():
+        scan_record_id = int(raw)
+    try:
+        job_id = lh.start_locate(domain=domain, mac=mac, ip=ip, user_email=_user_email(),
+                                 scan_record_id=scan_record_id)
+    except ValueError as exc:
+        flash(str(exc), "danger")
+        return redirect(url_for("switches.locate_host", mac=mac, ip=ip))
+    return redirect(url_for("switches.locate_host", job=job_id))
+
+
+@switches_bp.route("/locate/job/<job_id>")
+@domain_admin_required
+def locate_host_job(job_id):
+    from webapp import locate_host as lh
+    status = lh.get_status(job_id, user_email=_user_email())
+    if status is None:
+        return jsonify({"ok": False, "error": "unknown job"}), 404
+    return jsonify({"ok": True, "state": status["state"], "progress": status["progress"],
+                    "total": status["total"], "log_tail": status["log_tail"],
+                    "phase": status.get("phase"), "error": status["error"]})

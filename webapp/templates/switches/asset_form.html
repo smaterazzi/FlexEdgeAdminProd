@@ -1,0 +1,126 @@
+{% extends "base.html" %}
+{% block title %}{% if asset %}Edit switch{% else %}Add switch{% endif %}{% endblock %}
+
+{% block content %}
+<div class="filter-bar px-4 py-3">
+    <nav aria-label="breadcrumb">
+        <ol class="breadcrumb mb-0">
+            <li class="breadcrumb-item"><a href="{{ url_for('switches.switches_list') }}">Switches</a></li>
+            <li class="breadcrumb-item"><a href="{{ url_for('switches.assets_list') }}">Switch assets</a></li>
+            <li class="breadcrumb-item active">{% if asset %}{{ asset.ip }}{% else %}New{% endif %}</li>
+        </ol>
+    </nav>
+</div>
+
+<div class="p-4" style="max-width: 760px;">
+    {% with messages = get_flashed_messages(with_categories=true) %}
+    {% for category, msg in messages %}
+    <div class="alert alert-{{ category }} alert-dismissible fade show" role="alert">
+        {{ msg }}
+        <button type="button" class="btn-close" data-bs-dismiss="alert"></button>
+    </div>
+    {% endfor %}
+    {% endwith %}
+
+    <div class="card bg-dark border-secondary">
+        <div class="card-header">
+            <i class="bi bi-hdd-rack"></i>
+            {% if asset %}Edit switch{% else %}Add switch{% endif %} —
+            <span class="badge bg-secondary">{{ domain.display_name }}</span> <code class="small">{{ domain.slug }}</code>
+            {% if asset and asset.source == 'netsight' %}
+            <span class="badge bg-info text-dark ms-2">netsight</span>
+            {% endif %}
+        </div>
+        <div class="card-body">
+            {% if asset and asset.source == 'netsight' %}
+            <div class="alert alert-info small py-2">
+                This switch is synced from NetSight: IP, name, vendor, model and firmware are refreshed on every sync.
+                Only SSH port, credential, active flag and (when unknown) the OS family are editable here.
+            </div>
+            {% endif %}
+            {% set synced = asset and asset.source == 'netsight' %}
+            <form method="POST" autocomplete="off">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+
+                <div class="row g-3 mb-3">
+                    <div class="col-md-5">
+                        <label class="form-label">IP address <span class="text-danger">*</span></label>
+                        <input type="text" class="form-control bg-dark text-light border-secondary font-monospace"
+                               name="ip" value="{{ form.ip }}" required maxlength="45" placeholder="10.0.0.10"
+                               {% if synced %}readonly{% endif %}>
+                    </div>
+                    <div class="col-md-7">
+                        <label class="form-label">Name</label>
+                        <input type="text" class="form-control bg-dark text-light border-secondary"
+                               name="name" value="{{ form.name }}" maxlength="255" placeholder="sysName"
+                               {% if synced %}readonly{% endif %}>
+                    </div>
+                </div>
+
+                <div class="row g-3 mb-3">
+                    <div class="col-md-4">
+                        <label class="form-label">Vendor</label>
+                        <input type="text" class="form-control bg-dark text-light border-secondary"
+                               name="vendor" value="{{ form.vendor }}" maxlength="32" placeholder="extreme"
+                               {% if synced %}readonly{% endif %}>
+                    </div>
+                    <div class="col-md-4">
+                        <label class="form-label">Model</label>
+                        <input type="text" class="form-control bg-dark text-light border-secondary"
+                               name="model" value="{{ form.model }}" maxlength="128" placeholder="X440G2-24p-10G4"
+                               {% if synced %}readonly{% endif %}>
+                    </div>
+                    <div class="col-md-4">
+                        <label class="form-label">OS family</label>
+                        <select class="form-select bg-dark text-light border-secondary" name="os_family">
+                            {% for fam in os_families %}
+                            <option value="{{ fam }}" {% if form.os_family == fam %}selected{% endif %}>{{ fam }}</option>
+                            {% endfor %}
+                        </select>
+                        <div class="form-text">exos = ExtremeXOS / Switch Engine · voss = VOSS / Fabric Engine · isw = ISW industrial.</div>
+                    </div>
+                </div>
+
+                <div class="row g-3 mb-3">
+                    <div class="col-md-4">
+                        <label class="form-label">SSH port</label>
+                        <input type="number" class="form-control bg-dark text-light border-secondary"
+                               name="ssh_port" value="{{ form.ssh_port }}" min="1" max="65535">
+                    </div>
+                    <div class="col-md-8">
+                        <label class="form-label">SSH credential</label>
+                        <select class="form-select bg-dark text-light border-secondary" name="credential_id">
+                            <option value="" {% if not form.credential_id %}selected{% endif %}>Domain default</option>
+                            {% for c in credentials %}
+                            <option value="{{ c.id }}" {% if form.credential_id == c.id|string %}selected{% endif %}>
+                                {{ c.name }} ({{ c.username }}){% if c.is_default %} — default{% endif %}
+                            </option>
+                            {% endfor %}
+                        </select>
+                        <div class="form-text">Leave on "Domain default" unless this switch needs its own login.
+                            <a href="{{ url_for('switches.credentials_list') }}">Manage credentials</a></div>
+                    </div>
+                </div>
+
+                <div class="form-check form-switch mb-3">
+                    <input class="form-check-input" type="checkbox" name="is_active" value="1" id="is_active"
+                           {% if form.is_active %}checked{% endif %}>
+                    <label class="form-check-label" for="is_active">Active</label>
+                </div>
+
+                {% if asset and asset.ssh_host_key %}
+                <div class="mb-3">
+                    <label class="form-label">Pinned SSH host key</label>
+                    <pre class="small bg-black text-light p-2 border border-secondary rounded mb-0" style="white-space: pre-wrap; word-break: break-all;">{{ asset.ssh_host_key }}</pre>
+                </div>
+                {% endif %}
+
+                <div class="d-flex gap-2">
+                    <button type="submit" class="btn btn-primary btn-sm"><i class="bi bi-save me-1"></i>Save</button>
+                    <a href="{{ url_for('switches.assets_list') }}" class="btn btn-secondary btn-sm">Cancel</a>
+                </div>
+            </form>
+        </div>
+    </div>
+</div>
+{% endblock %}

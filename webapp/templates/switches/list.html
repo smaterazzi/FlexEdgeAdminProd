@@ -6,6 +6,14 @@
     <div class="d-flex justify-content-between align-items-center mb-1">
         <h4 class="mb-0"><i class="bi bi-hdd-network"></i> Switches</h4>
         <div class="d-flex align-items-center gap-2">
+            <a href="{{ url_for('switches.assets_list') }}" class="btn btn-sm btn-outline-warning"
+               title="Switch inventory FlexEdge keeps (synced from NetSight or manual) + SSH credentials.">
+                <i class="bi bi-hdd-rack"></i> Switch assets
+            </a>
+            <a href="{{ url_for('switches.locate_host') }}" class="btn btn-sm btn-outline-success"
+               title="Find the switch port a host (MAC) is plugged into — queries every switch asset over SSH.">
+                <i class="bi bi-geo-alt"></i> Locate host
+            </a>
             <a href="{{ url_for('switches.vlan_check') }}" class="btn btn-sm btn-outline-info"
                title="Compare firewall interface VLANs with the switch ports they are plugged into.">
                 <i class="bi bi-ui-checks-grid"></i> VLAN check

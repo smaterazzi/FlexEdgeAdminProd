@@ -251,6 +251,10 @@ register_feature("letsencrypt", "Let's Encrypt")
 register_feature("tls_deploy", "TLS — deploy pipeline")
 register_feature("engine_scan_history", "Engine Scan History")
 register_feature("engine_sginfo", "Engine sgInfo")
+# Switch assets (Workstream A assets + C drivers + Workstream B `switch-query` SSH
+# transport, 2026-10-28). register_feature is idempotent, so the same call
+# in webapp/switch_ssh.py is harmless whichever module loads first.
+register_feature("switches", "Switch assets")
 
 # ── Auth ─────────────────────────────────────────────────────────────────
 

@@ -1017,6 +1017,92 @@ class SwitchPortLink(db.Model):
                 f"if{self.interface_id} → {self.switch_ip} {self.port_name} ({self.source})>")
 
 
+class SwitchCredential(db.Model):
+    """
+    SSH login for switches of one Domain (Locate-host workstream A,
+    webapp/switch_assets.py). The password is Fernet-encrypted at rest like
+    `api_keys` / `netsight_connections` and is never rendered back. One row
+    per Domain may be `is_default` (enforced in code, not by the DB):
+    assets without an explicit `credential_id` fall back to it.
+    """
+    __tablename__ = "switch_credentials"
+
+    id = db.Column(db.Integer, primary_key=True, autoincrement=True)
+    domain_id = db.Column(db.Integer, db.ForeignKey("domains.id", ondelete="CASCADE"),
+                          nullable=False, index=True)
+    name = db.Column(db.String(64), nullable=False)
+    username = db.Column(db.String(64), nullable=False)
+    encrypted_password = db.Column(EncryptedString, nullable=False)
+    is_default = db.Column(db.Boolean, default=False, nullable=False)
+    os_family = db.Column(db.String(32), default="", nullable=False)   # hint: exos | voss | isw | ""
+    notes = db.Column(db.Text, default="", nullable=False)
+    created_by_id = db.Column(db.Integer, db.ForeignKey("users.id", ondelete="SET NULL"),
+                              nullable=True)
+    created_at = db.Column(db.DateTime, default=_utcnow, nullable=False)
+    updated_at = db.Column(db.DateTime, default=_utcnow, onupdate=_utcnow, nullable=False)
+
+    domain = db.relationship("Domain", foreign_keys=[domain_id])
+    created_by = db.relationship("User", foreign_keys=[created_by_id])
+
+    @property
+    def password(self) -> str:
+        return self.encrypted_password  # EncryptedString handles decryption
+
+    @password.setter
+    def password(self, plaintext: str):
+        self.encrypted_password = plaintext  # EncryptedString handles encryption
+
+    def __repr__(self):
+        return f"<SwitchCredential #{self.id} {self.name!r} domain={self.domain_id} user={self.username}>"
+
+
+class SwitchAsset(db.Model):
+    """
+    One switch FlexEdge knows about in a Domain (Locate-host workstream A).
+    `source='netsight'` rows are upserted by `switch_assets.sync_from_netsight`
+    and flipped `is_active=False` (never deleted) when Site Engine stops
+    reporting them; `source='manual'` rows are operator-owned — sync only
+    refreshes their firmware / sysDescr, never name or identity. The SSH
+    host key is pinned on first contact (TOFU, like `dhcp_ssh.py`).
+    """
+    __tablename__ = "switch_assets"
+    __table_args__ = (
+        db.UniqueConstraint("domain_id", "ip", name="uq_switch_asset_domain_ip"),
+    )
+
+    id = db.Column(db.Integer, primary_key=True, autoincrement=True)
+    domain_id = db.Column(db.Integer, db.ForeignKey("domains.id", ondelete="CASCADE"),
+                          nullable=False, index=True)
+    ip = db.Column(db.String(45), nullable=False)
+    name = db.Column(db.String(255), default="", nullable=False)
+    vendor = db.Column(db.String(32), default="unknown", nullable=False)     # extreme | unknown
+    model = db.Column(db.String(128), default="", nullable=False)
+    os_family = db.Column(db.String(32), default="unknown", nullable=False)  # exos | voss | isw | unknown
+    firmware = db.Column(db.String(128), default="", nullable=False)
+    serial = db.Column(db.String(128), default="", nullable=False)
+    port_count = db.Column(db.Integer, nullable=True)
+    sys_descr = db.Column(db.Text, default="", nullable=False)
+    site = db.Column(db.String(255), default="", nullable=False)
+    source = db.Column(db.String(16), default="manual", nullable=False)      # netsight | manual
+    is_active = db.Column(db.Boolean, default=True, nullable=False)
+    ssh_port = db.Column(db.Integer, default=22, nullable=False)
+    ssh_host_key = db.Column(db.Text, default="", nullable=False)            # "<keytype> <base64>", TOFU
+    credential_id = db.Column(db.Integer,
+                              db.ForeignKey("switch_credentials.id", ondelete="SET NULL"),
+                              nullable=True)                                 # NULL = Domain default
+    last_seen_at = db.Column(db.DateTime, nullable=True)
+    created_at = db.Column(db.DateTime, default=_utcnow, nullable=False)
+    updated_at = db.Column(db.DateTime, default=_utcnow, onupdate=_utcnow, nullable=False)
+
+    domain = db.relationship("Domain", foreign_keys=[domain_id])
+    credential = db.relationship("SwitchCredential", foreign_keys=[credential_id])
+
+    def __repr__(self):
+        return (f"<SwitchAsset #{self.id} {self.ip} {self.name!r} {self.vendor}/{self.os_family} "
+                f"domain={self.domain_id} source={self.source}"
+                f"{'' if self.is_active else ' inactive'}>")
+
+
 class OptimizationSubmission(db.Model):
     """
     Rule-optimizer finding snapshot submitted by an operator for admin review.

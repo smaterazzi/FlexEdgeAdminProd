@@ -1,0 +1,253 @@
+{% extends "base.html" %}
+{% block title %}Locate host{% endblock %}
+
+{% block content %}
+<div class="filter-bar px-4 py-3">
+    <nav aria-label="breadcrumb">
+        <ol class="breadcrumb mb-0">
+            <li class="breadcrumb-item"><a href="{{ url_for('switches.switches_list') }}">Switches</a></li>
+            <li class="breadcrumb-item active">Locate host</li>
+        </ol>
+    </nav>
+</div>
+
+<div class="p-4">
+    <div class="d-flex justify-content-between align-items-center mb-1 flex-wrap gap-2">
+        <h4 class="mb-0"><i class="bi bi-geo-alt"></i> Locate host on switch port</h4>
+        <div class="d-flex gap-2">
+            <a href="{{ url_for('switches.assets_list') }}" class="btn btn-sm btn-outline-warning"
+               title="Switch inventory + SSH credentials the locate job uses.">
+                <i class="bi bi-hdd-rack"></i> Switch assets
+            </a>
+        </div>
+    </div>
+
+    <div class="text-muted small mb-3">
+        Asks every switch asset of <strong>{{ domain.display_name if domain else '—' }}</strong> over SSH where a
+        MAC is learned, then reads the port it sits on. Ports whose LLDP neighbour is another switch are reported
+        as <em>uplinks</em>; the remaining port is the <em>edge</em> — where the host is plugged in.
+        {% if domain %}
+        <span class="ms-1">
+            {{ assets_ready }} of {{ assets_total }} active switch asset(s) can be queried (EXOS + credential).
+        </span>
+        {% endif %}
+    </div>
+
+    {% with messages = get_flashed_messages(with_categories=true) %}
+    {% for category, msg in messages %}
+    <div class="alert alert-{{ category }} alert-dismissible fade show" role="alert">
+        {{ msg }}
+        <button type="button" class="btn-close" data-bs-dismiss="alert"></button>
+    </div>
+    {% endfor %}
+    {% endwith %}
+
+    {% with err = unavailable %}{% include "switches/_unavailable.html" %}{% endwith %}
+
+    {% if domain and not job %}
+    <form method="POST" action="{{ url_for('switches.locate_host_start') }}" class="card bg-dark border-secondary mb-3">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <div class="card-body row g-2 align-items-end">
+            <div class="col-md-4">
+                <label class="form-label" for="locate-mac">MAC address</label>
+                <input class="form-control bg-dark text-light border-secondary font-monospace" id="locate-mac" name="mac"
+                       value="{{ form.mac }}" placeholder="aa:bb:cc:dd:ee:ff" required autofocus>
+            </div>
+            <div class="col-md-3">
+                <label class="form-label" for="locate-ip">IP <span class="text-muted">(optional, shown with the result)</span></label>
+                <input class="form-control bg-dark text-light border-secondary font-monospace" id="locate-ip" name="ip"
+                       value="{{ form.ip }}" placeholder="10.0.0.42">
+            </div>
+            <div class="col-md-3">
+                <button class="btn btn-success" {% if not assets_ready %}disabled title="No switch asset with a credential and a supported OS"{% endif %}>
+                    <i class="bi bi-geo-alt"></i> Locate
+                </button>
+            </div>
+        </div>
+        {% if not assets_ready %}
+        <div class="card-footer small text-warning">
+            Nothing to query — <a href="{{ url_for('switches.assets_list') }}">sync switch assets</a> and
+            <a href="{{ url_for('switches.credentials_list') }}">add a switch credential</a> first.
+        </div>
+        {% endif %}
+    </form>
+    {% endif %}
+
+    {% if job and job.state == 'running' %}
+    <div class="card bg-dark border-info mb-3" id="locate-watcher"
+         data-status-url="{{ url_for('switches.locate_host_job', job_id=job.scan_id) }}"
+         data-done-url="{{ url_for('switches.locate_host', job=job.scan_id) }}">
+        <div class="card-header"><i class="bi bi-geo-alt"></i> Locating <code>{{ job.mac }}</code>…
+            <span class="text-muted small ms-2" id="locate-phase">phase 1 — FDB lookup</span></div>
+        <div class="card-body">
+            <div class="progress mb-2" style="height: 18px;">
+                <div class="progress-bar progress-bar-striped progress-bar-animated" id="locate-bar" style="width: 0%">0%</div>
+            </div>
+            <pre class="small text-muted mb-0" id="locate-log" style="max-height: 14em; overflow:auto;"></pre>
+        </div>
+    </div>
+    {% endif %}
+
+    {% if report %}
+    {% set edge = report.edge %}
+    <div class="d-flex align-items-center gap-2 flex-wrap mb-2">
+        <h5 class="mb-0"><code>{{ report.mac }}</code></h5>
+        {% if report.ip %}<code class="text-muted">{{ report.ip }}</code>{% endif %}
+        {% if report.vendor %}<span class="badge bg-secondary">{{ report.vendor }}</span>{% endif %}
+        <span class="text-muted small">{{ report.queried }} switch(es) queried · {{ report.hits|length }} hit(s) · {{ report.elapsed_ms }} ms</span>
+        <a href="{{ url_for('switches.locate_host', mac=report.mac, ip=report.ip) }}" class="btn btn-sm btn-outline-secondary ms-auto">
+            <i class="bi bi-arrow-clockwise"></i> Locate again
+        </a>
+    </div>
+
+    {% if edge %}
+    <div class="card bg-dark border-success mb-3" id="edge-card">
+        <div class="card-header"><i class="bi bi-check-circle text-success"></i> Edge port — the host is plugged in here</div>
+        <div class="card-body">
+            <div class="row g-3">
+                <div class="col-md-4">
+                    <div class="text-muted small">Switch</div>
+                    <div class="fs-5"><a href="{{ url_for('switches.switch_detail', ip=edge.switch_ip) }}">{{ edge.switch_name }}</a></div>
+                    <code>{{ edge.switch_ip }}</code>
+                </div>
+                <div class="col-md-2">
+                    <div class="text-muted small">Port</div>
+                    <div class="fs-4"><code>{{ edge.port }}</code></div>
+                    {% if edge.is_static %}<span class="badge bg-info text-dark">static FDB entry</span>{% endif %}
+                </div>
+                <div class="col-md-3">
+                    <div class="text-muted small">VLAN</div>
+                    <div class="fs-5">{{ edge.vlan_id if edge.vlan_id else 'untagged' }}
+                        {% if edge.vlan_name %}<span class="text-muted small">{{ edge.vlan_name }}</span>{% endif %}</div>
+                </div>
+                <div class="col-md-3">
+                    <div class="text-muted small">Description</div>
+                    <div>{{ (edge.port_info.description if edge.port_info else '') or '—' }}</div>
+                </div>
+                <div class="col-md-4">
+                    <div class="text-muted small">Link</div>
+                    {% if edge.port_info %}
+                    <div>{{ edge.port_info.link_state or '—' }}{% if edge.port_info.speed %}, {{ edge.port_info.speed }}{% endif %}{% if edge.port_info.duplex %}, {{ edge.port_info.duplex }}{% endif %}</div>
+                    <div class="text-muted small">admin {{ edge.port_info.admin_state or '—' }}
+                        {% if edge.port_info.last_link_change %}· last change {{ edge.port_info.last_link_change }}{% endif %}</div>
+                    {% else %}<div class="text-muted">—</div>{% endif %}
+                </div>
+                <div class="col-md-4">
+                    <div class="text-muted small">PoE</div>
+                    {% if edge.poe and edge.poe.state %}
+                    <div>{{ edge.poe.state }}{% if edge.poe.power_w is not none %} · {{ edge.poe.power_w }} W{% endif %}{% if edge.poe.class %} · {{ edge.poe.class }}{% endif %}</div>
+                    <div class="text-muted small">{% if edge.poe.priority %}priority {{ edge.poe.priority }}{% endif %}{% if edge.poe.fault and edge.poe.fault != 'None' %} · fault {{ edge.poe.fault }}{% endif %}</div>
+                    {% else %}<div class="text-muted">not a PoE port / no data</div>{% endif %}
+                </div>
+                <div class="col-md-4">
+                    <div class="text-muted small">LLDP neighbour</div>
+                    {% if edge.lldp %}
+                    <div>{{ edge.lldp.system_name or edge.lldp.chassis_id or '—' }}{% if edge.lldp.port_id %} <code>{{ edge.lldp.port_id }}</code>{% endif %}</div>
+                    <div class="text-muted small">{{ edge.lldp.mgmt_addresses|join(', ') }}{% if edge.lldp.port_desc %} · {{ edge.lldp.port_desc }}{% endif %}</div>
+                    {% else %}<div class="text-muted">none (a plain end device)</div>{% endif %}
+                </div>
+            </div>
+        </div>
+    </div>
+    {% elif report.edge_ambiguous %}
+    <div class="alert alert-warning"><i class="bi bi-exclamation-triangle"></i>
+        <strong>Several edge ports learned this MAC.</strong> The MAC is seen on more than one port with no
+        switch behind it — a hub / unmanaged switch, a bridged VM host, or stale FDB entries. All hits are listed below.</div>
+    {% elif report.hits %}
+    <div class="alert alert-warning"><i class="bi bi-exclamation-triangle"></i>
+        <strong>Only seen on uplinks.</strong> The switch that learned the MAC on an access port is not in this
+        Domain's switch assets (or could not be queried — see errors / skipped below).</div>
+    {% else %}
+    <div class="alert alert-secondary"><i class="bi bi-question-circle"></i>
+        <strong>Not found on any queried switch.</strong> FDB entries age out after ~5 minutes of silence on EXOS —
+        make the host talk (ping it) and locate again. Wireless clients resolve to the AP's port.</div>
+    {% endif %}
+
+    {% set others = report.hits|rejectattr('role', 'equalto', 'edge')|list if edge else report.hits %}
+    {% if others %}
+    <div class="card bg-dark border-secondary mb-3">
+        <div class="card-header text-muted small">{% if edge %}Also seen on (uplinks / firewall ports){% else %}All hits{% endif %}</div>
+        <div class="table-responsive">
+            <table class="table table-sm table-dark mb-0 align-middle managed-table" id="locate-hits" data-export-name="locate-hits">
+                <thead><tr><th>Switch</th><th>Port</th><th>VLAN</th><th>Role</th><th>Description</th><th>Link</th><th>PoE</th><th>LLDP neighbour</th></tr></thead>
+                <tbody>
+                {% for h in others %}
+                <tr>
+                    <td><a href="{{ url_for('switches.switch_detail', ip=h.switch_ip) }}">{{ h.switch_name }}</a> <span class="text-muted small">{{ h.switch_ip }}</span></td>
+                    <td><code>{{ h.port }}</code></td>
+                    <td>{{ h.vlan_id if h.vlan_id else 'untagged' }}{% if h.vlan_name %} <span class="text-muted small">{{ h.vlan_name }}</span>{% endif %}</td>
+                    <td>{% if h.role == 'uplink' %}<span class="badge bg-secondary">uplink</span>
+                        {% elif h.role == 'firewall' %}<span class="badge bg-info text-dark">firewall</span>
+                        {% else %}<span class="badge bg-success">edge</span>{% endif %}</td>
+                    <td class="small">{{ (h.port_info.description if h.port_info else '') or '—' }}</td>
+                    <td class="small">{% if h.port_info %}{{ h.port_info.link_state or '—' }}{% if h.port_info.speed %}, {{ h.port_info.speed }}{% endif %}{% else %}—{% endif %}</td>
+                    <td class="small">{% if h.poe and h.poe.state %}{{ h.poe.state }}{% if h.poe.power_w is not none %} · {{ h.poe.power_w }} W{% endif %}{% else %}—{% endif %}</td>
+                    <td class="small">{% if h.lldp %}{{ h.lldp.system_name or h.lldp.chassis_id }}{% if h.lldp.port_id %} <code>{{ h.lldp.port_id }}</code>{% endif %}{% else %}—{% endif %}</td>
+                </tr>
+                {% endfor %}
+                </tbody>
+            </table>
+        </div>
+    </div>
+    {% endif %}
+
+    {% set fw = report.firewall or {} %}
+    {% if fw.reservation or fw.scan_host %}
+    <div class="card bg-dark border-secondary mb-3">
+        <div class="card-header text-muted small"><i class="bi bi-shield"></i> Firewall-side context</div>
+        <div class="card-body small">
+            {% if fw.reservation %}
+            <div class="mb-1"><strong>DHCP reservation:</strong>
+                <a href="{{ url_for('dhcp.scope_detail', scope_id=fw.reservation.scope_id) }}">{{ fw.reservation.name }}</a>
+                → <code>{{ fw.reservation.ip }}</code> on {{ fw.reservation.engine }} {{ fw.reservation.subnet }}
+                <span class="badge bg-secondary">{{ fw.reservation.status }}</span></div>
+            {% endif %}
+            {% if fw.scan_host %}
+            <div><strong>Last engine scan:</strong>
+                <a href="{{ url_for('scan_history.detail', scan_id=fw.scan_host.scan_id) }}">scan #{{ fw.scan_host.scan_id }}</a>
+                ({{ fw.scan_host.engine }}, {{ fw.scan_host.started_at }}) — <code>{{ fw.scan_host.ip }}</code>
+                {% if fw.scan_host.hostname %}{{ fw.scan_host.hostname }}{% endif %}
+                {% if fw.scan_host.open_ports %}<span class="text-muted">open: {{ fw.scan_host.open_ports }}</span>{% endif %}</div>
+            {% endif %}
+        </div>
+    </div>
+    {% endif %}
+
+    {% if report.errors or report.skipped %}
+    <details class="mb-3">
+        <summary class="text-warning small">
+            {{ report.errors|length }} switch error(s), {{ report.skipped|length }} skipped
+        </summary>
+        <ul class="small mb-0 mt-2">
+            {% for e in report.errors %}<li class="text-warning"><code>{{ e.ip }}</code> {{ e.name }} — {{ e.stage }}: {{ e.reason }}</li>{% endfor %}
+            {% for s in report.skipped %}<li class="text-muted"><code>{{ s.ip }}</code> {{ s.name }} — skipped: {{ s.reason }}</li>{% endfor %}
+        </ul>
+    </details>
+    {% endif %}
+    <div class="text-muted small">Results are kept in memory for 15 minutes and are not stored.</div>
+    {% endif %}
+</div>
+
+<script>
+(function () {
+    // Watcher — every value read from data-* / JSON and written with textContent only.
+    var watcher = document.getElementById("locate-watcher");
+    if (!watcher) return;
+    var bar = document.getElementById("locate-bar"), logEl = document.getElementById("locate-log");
+    var phaseEl = document.getElementById("locate-phase");
+    (function poll() {
+        fetch(watcher.dataset.statusUrl, {headers: {"Accept": "application/json"}})
+            .then(function (r) { return r.json(); })
+            .then(function (d) {
+                if (!d.ok || d.state !== "running") { window.location = watcher.dataset.doneUrl; return; }
+                var pct = d.total ? Math.round(100 * d.progress / d.total) : 0;
+                bar.style.width = pct + "%"; bar.textContent = d.progress + " / " + d.total;
+                logEl.textContent = (d.log_tail || []).join("\n");
+                phaseEl.textContent = d.phase === 2 ? "phase 2 — port detail" : "phase 1 — FDB lookup";
+                setTimeout(poll, 1000);
+            })
+            .catch(function () { setTimeout(poll, 3000); });
+    })();
+})();
+</script>
+{% endblock %}

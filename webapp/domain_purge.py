@@ -58,8 +58,8 @@ from webapp.models import (
     Domain, DomainCertPattern, EngineScanHost, EngineScanRecord,
     EngineSginfoCollection, EngineTerminalSession, FeatureBypassSetting,
     ManagedCertificate, OptimizationSubmission, PendingChange, PlatformLog,
-    SmcObject, SmtpConfig, TLSActivityLog, TLSDeployment, TLSDeploymentLog,
-    UserDomainAccess,
+    SmcObject, SmtpConfig, SwitchAsset, SwitchCredential, TLSActivityLog,
+    TLSDeployment, TLSDeploymentLog, UserDomainAccess,
 )
 
 log = logging.getLogger(__name__)
@@ -187,6 +187,11 @@ def purge_domain(domain: Domain) -> PurgeReport:
 
         report.rows_deleted["remote_agents"] = _bulk_delete(
             RemoteAgent.query.filter_by(domain_id=did))
+        # Switch inventory — assets reference credentials (SET NULL), so assets first
+        report.rows_deleted["switch_assets"] = _bulk_delete(
+            SwitchAsset.query.filter_by(domain_id=did))
+        report.rows_deleted["switch_credentials"] = _bulk_delete(
+            SwitchCredential.query.filter_by(domain_id=did))
 
         # 5) The Domain row itself. Surviving audit platform_logs get
         #    domain_id SET NULL via the FK at this point.
