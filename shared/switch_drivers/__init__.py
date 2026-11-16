@@ -9,17 +9,28 @@ verbatim). Transport lives elsewhere; a driver only ever sees text.
 Every parser is tolerant: lines it does not understand are skipped, partial
 data is returned, nothing raises on unexpected input.
 
-    from shared.switch_drivers import get_driver, normalise_mac
-    drv = get_driver("exos")            # or "switch-engine"
-    drv.commands("fdb_mac", mac="aa:bb:cc:dd:ee:ff")   -> "show fdb aa:bb:cc:dd:ee:ff"
-    drv.parse_fdb(text)                 -> [{"mac": ..., "port": ..., ...}, ...]
+Two layers per driver:
+
+* the **neutral contract** (`contract.py`) — operations (`fdb_lookup`,
+  `fdb_table`, `port_detail`, `poe_port`, `neighbors`, `port_neighbors`,
+  `lags`, `identity`) that return runner command specs + a parser producing
+  vendor-neutral shapes. This is what the webapp uses, and only through
+  `webapp/switch_objects.py`:
+
+      op = get_driver("exos").operation("fdb_lookup", mac="aa:bb:cc:dd:ee:ff")
+      op.commands  -> [{"command_id": "fdb_mac", "args": {"mac": "aa:bb:cc:dd:ee:ff"}}]
+      op.parse(results) -> {"rows": [...], "total": ..., "aging_s": ...}
+
+* the **low-level parsers** underneath (`parse_fdb`, `parse_lldp_neighbors`,
+  …) — one per CLI command, vendor-shaped, tested against fixtures.
 """
 from __future__ import annotations
 
 import re
 from typing import Optional
 
-__all__ = ["DRIVERS", "get_driver", "normalise_mac", "UnknownDriver"]
+__all__ = ["DRIVERS", "get_driver", "normalise_mac", "UnknownDriver", "families",
+           "implements_contract"]
 
 _HEX12 = re.compile(r"^[0-9a-f]{12}$")
 
@@ -53,9 +64,12 @@ class UnknownDriver(KeyError):
 def _build_registry():
     from .exos import ExosDriver   # local import keeps the package import light
 
-    reg = {"exos": ExosDriver}
-    for alias in getattr(ExosDriver, "aliases", ()):
-        reg.setdefault(alias, ExosDriver)
+    from .ios import IosDriver     # Cisco Catalyst classic IOS 12.x — UNVERIFIED (synthetic fixtures)
+
+    reg = {"exos": ExosDriver, "ios": IosDriver}
+    for cls in (ExosDriver, IosDriver):
+        for alias in getattr(cls, "aliases", ()):
+            reg.setdefault(alias, cls)
     return reg
 
 
@@ -69,3 +83,17 @@ def get_driver(os_family: str):
     if cls is None:
         raise UnknownDriver(f"no switch driver for os_family {os_family!r} (known: {sorted(DRIVERS)})")
     return cls()
+
+
+def implements_contract(driver) -> bool:
+    """True when `driver` (class or instance) implements every operation of
+    the neutral contract (shared/switch_drivers/contract.py) plus
+    `canon_port` / `is_lag_port`. Only such drivers are used by features."""
+    from .contract import OPERATIONS
+    return all(callable(getattr(driver, "op_" + n, None)) for n in OPERATIONS) and \
+        callable(getattr(driver, "canon_port", None)) and callable(getattr(driver, "is_lag_port", None))
+
+
+def families() -> list:
+    """The canonical os_family of every registered driver (aliases folded)."""
+    return sorted({cls.os_family for cls in DRIVERS.values()})

@@ -63,9 +63,9 @@ MAX_ENTRIES = 1024          # per section
 
 # ── Named TTL levels (operator-facing labels) ────────────────────────────
 #
-# Two cache "speeds" the codebase picks at every call site. Naming is
+# Three cache "speeds" the codebase picks at every call site. Naming is
 # operator-facing: when discussing caching with Simone, talk about
-# "Loose" vs "Quick" — not raw seconds.
+# "Loose" / "Quick" / "Live" — not raw seconds.
 #
 #   LOOSE_REFRESH_TTL  ("Loose refresh", 24 h default)
 #       For inventory data FlexEdge does NOT mutate (engine lists,
@@ -82,11 +82,20 @@ MAX_ENTRIES = 1024          # per section
 #       current even on the unlikely path where queue-runner
 #       invalidation didn't fire.
 #
-# Both are operator-overridable through `platform_settings` keys
-# `cache_ttl_loose_seconds` and `cache_ttl_quick_seconds`. The admin
-# page at `/admin/cache-settings` exposes the form. Read once per
-# process and memoised — call `reload_ttl_settings()` after a change
-# to pick up the new values without a process restart.
+#   LIVE_REFRESH_TTL   ("Live refresh", 5 min default — 2026-10-28)
+#       For data that ages ON THE DEVICE ITSELF, whatever FlexEdge does:
+#       a switch's forwarding database (`show fdb`) forgets a dynamic
+#       MAC after its aging time — 300 s on EXOS (`FDB Aging time: 300`).
+#       Caching an FDB snapshot longer than that would answer from a
+#       table the switch has already dropped. Used by the switch.fdb /
+#       switch.fdb_mac sections (webapp/switch_objects.py).
+#
+# All three are operator-overridable through `platform_settings` keys
+# `cache_ttl_loose_seconds`, `cache_ttl_quick_seconds` and
+# `cache_ttl_live_seconds`. The admin page at `/admin/cache-settings`
+# exposes the form. Read once per process and memoised — call
+# `reload_ttl_settings()` after a change to pick up the new values
+# without a process restart.
 #
 # **TTL changes only affect newly-CREATED sections** (per the
 # `_get_section_cache` semantics: TTL is set-and-stuck at section
@@ -96,11 +105,13 @@ MAX_ENTRIES = 1024          # per section
 
 LOOSE_REFRESH_TTL = 24 * 3600   # 24 hours
 QUICK_REFRESH_TTL = 1 * 3600    # 1 hour
+LIVE_REFRESH_TTL = 5 * 60       # 5 minutes — EXOS FDB aging time is 300 s
 
 # Memoised overrides — populated lazily on first access, cleared by
 # `reload_ttl_settings()` after the operator saves a new value.
 _loose_ttl_override: int | None = None
 _quick_ttl_override: int | None = None
+_live_ttl_override: int | None = None
 _overrides_loaded = False
 _overrides_lock = threading.Lock()
 
@@ -120,7 +131,7 @@ def _read_platform_setting_int(key: str) -> int | None:
 
 
 def _ensure_overrides_loaded():
-    global _loose_ttl_override, _quick_ttl_override, _overrides_loaded
+    global _loose_ttl_override, _quick_ttl_override, _live_ttl_override, _overrides_loaded
     if _overrides_loaded:
         return
     with _overrides_lock:
@@ -130,6 +141,8 @@ def _ensure_overrides_loaded():
             "cache_ttl_loose_seconds")
         _quick_ttl_override = _read_platform_setting_int(
             "cache_ttl_quick_seconds")
+        _live_ttl_override = _read_platform_setting_int(
+            "cache_ttl_live_seconds")
         _overrides_loaded = True
 
 
@@ -162,9 +175,22 @@ def get_quick_ttl() -> int:
     return _clamp_ttl(base)
 
 
+def get_live_ttl() -> int:
+    """Effective Live-refresh TTL, in seconds.
+
+    Reads `platform_settings.cache_ttl_live_seconds` once per process
+    (cached). Falls back to ``LIVE_REFRESH_TTL`` (5 min) when the
+    setting is absent or the DB isn't available. Same [60 s, 24 h]
+    clamp as the other tiers — but an operator should keep it at or
+    below the switches' FDB aging time (300 s on EXOS)."""
+    _ensure_overrides_loaded()
+    base = _live_ttl_override if _live_ttl_override is not None else LIVE_REFRESH_TTL
+    return _clamp_ttl(base)
+
+
 def reload_ttl_settings():
     """Re-read the TTL overrides from `platform_settings` on the next
-    `get_loose_ttl()` / `get_quick_ttl()` call. Existing cache sections
+    `get_loose_ttl()` / `get_quick_ttl()` / `get_live_ttl()` call. Existing cache sections
     keep their original TTLs (set-and-stuck per `_get_section_cache`);
     a process restart is needed for full effect on long-lived sections.
     Safe to call from a request handler after the operator saves a
@@ -473,8 +499,18 @@ def invalidate(section: str, key_parts=None) -> int:
       node, pushing a policy, importing reservations).
     * ``section`` + ``key_parts``: drops the single entry. Use when you
       know exactly which (tenant, domain, key) was touched.
+
+    A section that was never read has nothing to drop: it is NOT created
+    here (2026-10-28). Creating it with ``DEFAULT_TTL`` used to make that
+    TTL stick (section TTL is set-and-stuck) — e.g. invalidating the
+    Live-tier ``switch.fdb`` before its first read would have cached FDB
+    snapshots for an hour instead of five minutes.
     """
-    cache, lock = _get_section_cache(section, DEFAULT_TTL)
+    with _global_lock:
+        cache = _section_caches.get(section)
+        lock = _section_locks.get(section)
+    if cache is None or lock is None:
+        return 0
     with lock:
         if key_parts is None:
             n = len(cache)
@@ -554,6 +590,27 @@ def peek(section: str, key_parts):
     if cached is None:
         return None
     return cached[0]
+
+
+def peek_cached(section: str, key_parts):
+    """Like ``peek`` but returns the ``CachedValue`` (data + ``cached_at`` /
+    ``age_seconds``) so a caller can show how old a reused answer is, or
+    ``None`` on miss. Never fetches, never creates the section. Used by
+    `webapp/switch_objects.py` to answer one MAC from a fresh full FDB
+    snapshot without a switch round-trip."""
+    if section not in _section_caches:
+        return None
+    cache = _section_caches[section]
+    lock = _section_locks[section]
+    cache_key = _build_key(section, key_parts)
+    with lock:
+        cached = cache.get(cache_key)
+    if cached is None:
+        return None
+    data, cached_at = cached[0], cached[1]
+    return CachedValue(data=data, cached_at=cached_at, served_from_cache=True,
+                       section=section, cache_key=cache_key,
+                       domain_id=_extract_domain_id(key_parts))
 
 
 def list_sections() -> list[str]:

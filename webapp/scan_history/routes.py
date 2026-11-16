@@ -164,9 +164,33 @@ def detail(scan_id: int):
     except Exception as exc:
         log.warning("port_services_map build failed: %s", exc)
 
+    # "Locate all" (webapp/locate_host.start_locate_bulk): `?locate_job=` shows
+    # the watcher while it runs and a one-off summary when done — the
+    # per-host results are already on the rows (switch_* columns).
+    locate_job, locate_summary = None, None
+    job_id = (request.args.get("locate_job") or "").strip()
+    if job_id:
+        from webapp import locate_host as lh
+        st = lh.get_status(job_id, user_email=_user_email())
+        if st is None or st.get("kind") != "bulk" or st.get("scan_record_id") != rec.id:
+            flash("That Locate all run is no longer available (kept for 15 minutes) — "
+                  "the located ports are on the rows below.", "secondary")
+            return redirect(url_for("scan_history.detail", scan_id=rec.id))
+        if st["state"] == "done":
+            locate_summary = lh.consume_report(job_id, user_email=_user_email())
+            hosts = service.get_hosts(rec)          # re-read: the job wrote the rows
+        elif st["state"] == "failed":
+            flash(f"Locate all failed: {st.get('error')}", "danger")
+            return redirect(url_for("scan_history.detail", scan_id=rec.id))
+        else:
+            locate_job = st
+    mac_hosts = sum(1 for h in hosts if h.mac)
+
     return render_template("scan_history/detail.html",
                            scan=rec, hosts=hosts,
-                           port_services_map=port_services_map)
+                           port_services_map=port_services_map,
+                           locate_job=locate_job, locate_summary=locate_summary,
+                           mac_hosts=mac_hosts)
 
 
 # ── Per-row mutators ────────────────────────────────────────────────────
@@ -392,13 +416,21 @@ def export_csv(scan_id: int):
     buf = StringIO()
     w = csv.writer(buf)
     w.writerow(["ip", "icmp_reply", "arp_reply", "mac", "hostname",
-                "open_ports", "closed_ports"])
+                "open_ports", "closed_ports",
+                "switch_ip", "switch_name", "switch_port", "switch_vlan",
+                "poe_state", "poe_power_w", "located_at", "locate_note"])
     for h in service.get_hosts(rec):
         w.writerow([csv_safe(h.ip),
                     "1" if h.icmp_reply else "0",
                     "1" if h.arp_reply else "0",
                     csv_safe(h.mac), csv_safe(h.hostname),
-                    csv_safe(h.open_ports_csv), csv_safe(h.closed_ports_csv)])
+                    csv_safe(h.open_ports_csv), csv_safe(h.closed_ports_csv),
+                    csv_safe(h.switch_ip or ""), csv_safe(h.switch_name or ""),
+                    csv_safe(h.switch_port or ""), csv_safe(h.switch_vlan or ""),
+                    csv_safe(h.poe_state or ""),
+                    "" if h.poe_power_w is None else f"{h.poe_power_w:g}",
+                    h.located_at.isoformat(timespec="seconds") if h.located_at else "",
+                    csv_safe(h.locate_note or "")])
     # M4 (audit fix-up, 2026-05-09): SMC-derived engine_name /
     # source_iface_label can carry quotes or CRLF; sanitise before
     # interpolating into Content-Disposition.

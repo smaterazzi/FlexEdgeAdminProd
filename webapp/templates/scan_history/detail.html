@@ -49,6 +49,23 @@
         {% endif %}
       </button>
     </form>
+    {% if is_domain_admin and mac_hosts %}
+    <form method="post" action="{{ url_for('switches.locate_host_bulk') }}" class="btn-group" role="group"
+          id="locate-all-form">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+      <input type="hidden" name="scan_record_id" value="{{ scan.id }}">
+      <button type="submit" name="refresh" value="0" class="btn btn-sm btn-outline-success"
+              {% if locate_job %}disabled{% endif %}
+              title="Find the switch port of every host with a MAC ({{ mac_hosts }}): one FDB snapshot per switch (cached FDB younger than the Live TTL is reused), then port + PoE detail for the edge ports only">
+        <i class="bi bi-geo-alt"></i> Locate all
+      </button>
+      <button type="submit" name="refresh" value="1" class="btn btn-sm btn-outline-success"
+              {% if locate_job %}disabled{% endif %}
+              title="Locate all, refreshing from the switches (ignore cached FDB snapshots and topology)">
+        <i class="bi bi-arrow-clockwise"></i>
+      </button>
+    </form>
+    {% endif %}
     <a href="{{ url_for('scan_history.export_csv', scan_id=scan.id) }}"
        class="btn btn-sm btn-outline-secondary">
       <i class="bi bi-filetype-csv"></i> CSV
@@ -70,6 +87,47 @@
   <div class="col-auto"><span class="badge bg-secondary">{{ scan.total_targets }} targets</span></div>
   <div class="col-auto"><span class="badge bg-light text-dark">{{ (scan.ports_csv or '').count(',') + 1 if scan.ports_csv else 0 }} ports scanned</span></div>
 </div>
+
+{% if locate_job %}
+<div class="card border-info mb-3" id="locate-all-watcher"
+     data-status-url="{{ url_for('switches.locate_host_job', job_id=locate_job.scan_id) }}"
+     data-done-url="{{ url_for('scan_history.detail', scan_id=scan.id, locate_job=locate_job.scan_id) }}">
+  <div class="card-header py-2"><i class="bi bi-geo-alt"></i> Locate all — {{ locate_job.macs }} MAC(s)…
+    <span class="text-muted small ms-2" id="locate-all-phase">{{ locate_job.phase_label }}</span></div>
+  <div class="card-body py-2">
+    <div class="progress mb-2" style="height: 18px;">
+      <div class="progress-bar progress-bar-striped progress-bar-animated" id="locate-all-bar" style="width: 0%">0%</div>
+    </div>
+    <pre class="small text-muted mb-0" id="locate-all-log" style="max-height: 10em; overflow:auto;"></pre>
+  </div>
+</div>
+{% endif %}
+
+{% if locate_summary %}
+{% set ls = locate_summary %}
+<div class="alert {{ 'alert-warning' if ls.errors else 'alert-success' }} mb-3" id="locate-all-summary">
+  <i class="bi bi-geo-alt"></i>
+  <strong>Locate all:</strong> {{ ls.resolved }} of {{ ls.macs }} MAC(s) located on an edge port{% if ls.ambiguous %},
+  {{ ls.ambiguous }} ambiguous{% endif %}{% if ls.uplink_only %}, {{ ls.uplink_only }} only on uplinks{% endif %}{% if ls.switch_macs %},
+  {{ ls.switch_macs }} switch MAC(s){% endif %}{% if ls.not_found %},
+  {{ ls.not_found }} not in any FDB{% endif %}.
+  <span class="text-muted small">
+    {{ ls.switches_answered }} of {{ ls.switches }} switch(es) answered ·
+    FDB {{ ls.fdb_cached }} cached / {{ ls.fdb_live }} live{% if ls.cache_age_s is not none %} (oldest {{ ls.cache_age_s }} s){% endif %} ·
+    port detail {{ ls.phase2_ports }} port(s) on {{ ls.phase2_switches }} switch(es), {{ ls.phase2_sessions }} SSH session(s) ·
+    {{ '%.1f'|format(ls.elapsed_ms / 1000) }} s{% if ls.refresh %} · refreshed from the switches{% endif %}
+  </span>
+  {% if ls.errors or ls.skipped %}
+  <details class="small mt-1">
+    <summary>{{ ls.errors|length }} switch error(s), {{ ls.skipped|length }} skipped</summary>
+    <ul class="mb-0">
+      {% for e in ls.errors %}<li class="text-warning"><code>{{ e.ip }}</code> {{ e.name }} — {{ e.stage }}: {{ e.reason }}</li>{% endfor %}
+      {% for s in ls.skipped %}<li class="text-muted"><code>{{ s.ip }}</code> {{ s.name }} — skipped: {{ s.reason }}</li>{% endfor %}
+    </ul>
+  </details>
+  {% endif %}
+</div>
+{% endif %}
 
 <div class="card mb-3">
   <div class="card-header py-2">
@@ -144,6 +202,11 @@
           <th class="sortable" data-sort-key="host"   data-sort-type="text">Hostname <span class="sort-indicator"></span></th>
           <th class="sortable" data-sort-key="open"   data-sort-type="number">Open ports <span class="sort-indicator"></span></th>
           <th class="sortable text-muted" data-sort-key="closed" data-sort-type="number">Closed <span class="sort-indicator"></span></th>
+          <th class="sortable" data-sort-key="switch" data-sort-type="text" title="Switch the host was located on (Locate / Locate all)">Switch <span class="sort-indicator"></span></th>
+          <th class="sortable" data-sort-key="port"   data-sort-type="number">Port <span class="sort-indicator"></span></th>
+          <th class="sortable" data-sort-key="vlan"   data-sort-type="number">VLAN <span class="sort-indicator"></span></th>
+          <th class="sortable" data-sort-key="poe"    data-sort-type="number">PoE <span class="sort-indicator"></span></th>
+          <th class="sortable" data-sort-key="located" data-sort-type="text">Located <span class="sort-indicator"></span></th>
           <th data-no-sort data-no-export></th>
         </tr>
       </thead>
@@ -163,8 +226,15 @@
         {% set _is_silent = (not h.icmp_reply) and (not h.arp_reply) and (not _has_open) %}
         {% set _closed_count = (h.closed_ports_csv.count(',') + 1) if h.closed_ports_csv else 0 %}
         {% set _vendor = oui_vendor(h.mac) if h.mac else '' %}
+        {% set _port_parts = (h.switch_port or '').split(':') %}
+        {% set _port_sort = ((_port_parts[0]|int(0)) * 1000 + (_port_parts[1]|int(0))) if _port_parts|length > 1 else (h.switch_port|int(0) if h.switch_port else -1) %}
         <tr class="host-row"
-            data-search="{{ (h.ip ~ ' ' ~ (h.hostname or '') ~ ' ' ~ (h.mac or '') ~ ' ' ~ _vendor ~ ' ' ~ (h.open_ports_csv or '') ~ ' ' ~ _service_names|join(' '))|lower }}"
+            data-search="{{ (h.ip ~ ' ' ~ (h.hostname or '') ~ ' ' ~ (h.mac or '') ~ ' ' ~ _vendor ~ ' ' ~ (h.open_ports_csv or '') ~ ' ' ~ _service_names|join(' ') ~ ' ' ~ (h.switch_name or '') ~ ' ' ~ (h.switch_ip or '') ~ ' ' ~ (h.switch_vlan or '') ~ ' ' ~ (h.locate_note or ''))|lower }}"
+            data-switch-sort="{{ ((h.switch_name or '') ~ ' ' ~ (h.switch_ip or ''))|lower }}"
+            data-port-sort="{{ _port_sort }}"
+            data-vlan-sort="{{ (h.switch_vlan or '').split(' ')[0]|int(-1) }}"
+            data-poe-sort="{{ h.poe_power_w if h.poe_power_w is not none else -1 }}"
+            data-located-sort="{{ h.located_at.isoformat() if h.located_at else '' }}"
             data-icmp="{{ '1' if h.icmp_reply else '0' }}"
             data-arp="{{ '1' if h.arp_reply else '0' }}"
             data-open="{{ '1' if _has_open else '0' }}"
@@ -224,6 +294,23 @@
               —
             {% endif %}
           </td>
+          <td class="small" data-export-value="{{ (h.switch_name ~ ' ' ~ h.switch_ip) if h.switch_ip else '' }}">
+            {% if h.switch_ip %}
+              <a href="{{ url_for('switches.switch_detail', ip=h.switch_ip) }}">{{ h.switch_name or h.switch_ip }}</a>
+              <span class="text-muted">{{ h.switch_ip }}</span>
+            {% else %}<span class="text-muted">—</span>{% endif %}
+          </td>
+          <td data-export-value="{{ h.switch_port or '' }}">{% if h.switch_port %}<code>{{ h.switch_port }}</code>{% else %}<span class="text-muted">—</span>{% endif %}</td>
+          <td class="small">{{ h.switch_vlan or '—' }}</td>
+          <td class="small" data-export-value="{{ (h.poe_state ~ (' ' ~ ('%g'|format(h.poe_power_w)) ~ ' W' if h.poe_power_w is not none else '')) if h.poe_state else '' }}">
+            {% if h.poe_state %}{{ h.poe_state }}{% if h.poe_power_w is not none %} · {{ '%g'|format(h.poe_power_w) }} W{% endif %}{% else %}<span class="text-muted">—</span>{% endif %}
+          </td>
+          <td class="small" data-export-value="{{ ((h.located_at.isoformat(timespec='seconds') ~ ' ') if h.located_at else '') ~ (h.locate_note or '') }}">
+            {% if h.located_at %}<span title="{{ h.locate_note }}">{{ h.located_at.strftime('%Y-%m-%d %H:%M') }}</span>{% endif %}
+            {% if h.locate_note and not h.locate_note.startswith('located') %}
+              <div class="text-warning" style="max-width: 18em;">{{ h.locate_note }}</div>
+            {% elif not h.located_at %}<span class="text-muted">—</span>{% endif %}
+          </td>
           <td class="text-end text-nowrap">
             {% if h.mac %}
             <form method="POST" action="{{ url_for('switches.locate_host_start') }}" class="d-inline">
@@ -241,7 +328,7 @@
         </tr>
         {% endfor %}
         {% if not hosts %}
-        <tr id="empty-row"><td colspan="8" class="text-center text-muted py-3">No host results stored.</td></tr>
+        <tr id="empty-row"><td colspan="13" class="text-center text-muted py-3">No host results stored.</td></tr>
         {% endif %}
       </tbody>
     </table>
@@ -289,7 +376,10 @@
     let visible = 0;
     for (const tr of allRows) {
       const ok = matchesCategory(tr, activeFilter) && matchesText(tr, textQuery);
-      tr.style.display = ok ? "" : "none";
+      // Standing rule: page filters go through the FERowFilter arbiter
+      // (table-core.js) so the Excel / CSV export honours them.
+      if (window.FERowFilter) { FERowFilter.set(tr, "resultState", ok); }
+      else { tr.style.display = ok ? "" : "none"; }
       if (ok) visible++;
     }
     if (counterEl) {
@@ -376,12 +466,17 @@
       const dk = key === "open"   ? "openCount"
               :  key === "closed" ? "closedCount"
               :  key === "icmp"   ? "icmp"
+              :  key === "port"   ? "portSort"
+              :  key === "vlan"   ? "vlanSort"
+              :  key === "poe"    ? "poeSort"
               :  key;
       cmp = (a, b) => cmpNumber(a, b, dk);
     } else {
       const dk = key === "mac"    ? "macSort"
               :  key === "vendor" ? "vendorSort"
               :  key === "host"   ? "hostSort"
+              :  key === "switch" ? "switchSort"
+              :  key === "located" ? "locatedSort"
               :  key;
       cmp = (a, b) => cmpText(a, b, dk);
     }
@@ -401,6 +496,27 @@
 
   updateCounts();
   apply();
+})();
+
+(function () {
+  // Locate all watcher — values read from data-* / JSON, written with textContent only.
+  var w = document.getElementById("locate-all-watcher");
+  if (!w) return;
+  var bar = document.getElementById("locate-all-bar"), logEl = document.getElementById("locate-all-log");
+  var phaseEl = document.getElementById("locate-all-phase");
+  (function poll() {
+    fetch(w.dataset.statusUrl, {headers: {"Accept": "application/json"}})
+      .then(function (r) { return r.json(); })
+      .then(function (d) {
+        if (!d.ok || d.state !== "running") { window.location = w.dataset.doneUrl; return; }
+        var pct = d.total ? Math.round(100 * d.progress / d.total) : 0;
+        bar.style.width = pct + "%"; bar.textContent = d.progress + " / " + d.total;
+        logEl.textContent = (d.log_tail || []).join("\n");
+        phaseEl.textContent = d.phase_label || "";
+        setTimeout(poll, 1500);
+      })
+      .catch(function () { setTimeout(poll, 3000); });
+  })();
 })();
 </script>
 {% endblock %}

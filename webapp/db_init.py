@@ -267,6 +267,50 @@ def _migrate_post_create(db, app):
             db.session.rollback()
             log.error("switch_assets host-key migration failed: %s", exc)
 
+    # Locate redesign (2026-10-28): switch roles + upstream links (redundant
+    # uplinks) on switch_assets and the located switch port on
+    # engine_scan_hosts. Additive + idempotent: each column is added only
+    # when missing, so this runs every boot.
+    for table, columns in (
+        ("switch_assets", (
+            ("role", "VARCHAR(16) NOT NULL DEFAULT ''"),
+            ("role_source", "VARCHAR(16) NOT NULL DEFAULT ''"),
+            ("role_reason", "VARCHAR(255) NOT NULL DEFAULT ''"),
+            ("uplinks_json", "TEXT NOT NULL DEFAULT ''"),
+            ("dual_homed", "BOOLEAN NOT NULL DEFAULT 0"),
+            # Discovery from seeds (switch platform layer, 2026-11-16): source
+            # 'discovered' rows remember who announced them and wait for an
+            # operator's approval before anything dials them.
+            ("discovered_via_asset_id", "INTEGER"),
+            ("discovered_via_port", "VARCHAR(64) NOT NULL DEFAULT ''"),
+            ("discovered_protocol", "VARCHAR(8) NOT NULL DEFAULT ''"),
+            ("discovery_state", "VARCHAR(16) NOT NULL DEFAULT ''"),
+        )),
+        ("engine_scan_hosts", (
+            ("switch_ip", "VARCHAR(45) NOT NULL DEFAULT ''"),
+            ("switch_name", "VARCHAR(255) NOT NULL DEFAULT ''"),
+            ("switch_port", "VARCHAR(32) NOT NULL DEFAULT ''"),
+            ("switch_vlan", "VARCHAR(64) NOT NULL DEFAULT ''"),
+            ("poe_state", "VARCHAR(32) NOT NULL DEFAULT ''"),
+            ("poe_power_w", "FLOAT"),
+            ("located_at", "DATETIME"),
+            ("locate_note", "VARCHAR(255) NOT NULL DEFAULT ''"),
+        )),
+    ):
+        cols = _sqlite_columns(db, table)
+        if not cols:
+            continue
+        for name, decl in columns:
+            if name in cols:
+                continue
+            log.info("Adding %s.%s column", table, name)
+            try:
+                db.session.execute(db.text(f"ALTER TABLE {table} ADD COLUMN {name} {decl}"))
+                db.session.commit()
+            except Exception as exc:
+                db.session.rollback()
+                log.error("Failed to add %s.%s: %s", table, name, exc)
+
     # Add dhcp_reservations.source if missing (FortiGate-migration origin tag)
     cols = _sqlite_columns(db, "dhcp_reservations")
     if cols and "source" not in cols:

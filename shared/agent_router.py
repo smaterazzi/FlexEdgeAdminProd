@@ -199,6 +199,25 @@ def _domain_agents(domain):
     return RemoteAgent.query.filter_by(domain_id=domain.id).order_by(RemoteAgent.name).all()
 
 
+def declared_reachable(domain, ip: str, *, agents=None, server_networks=None) -> Optional[str]:
+    """Who is *declared* to reach `ip`: ``"agent:<name>"`` (first agent of
+    the Domain whose reachable networks cover it — online or not),
+    ``"server"`` (the server's own reachable networks), or None. A static
+    check on what admins declared — the gate for approving a discovered
+    switch (an address no executor is meant to reach is refused)."""
+    try:
+        ip = str(ipaddress.ip_address(str(ip).strip()))
+    except ValueError:
+        return None
+    if agents is None:
+        agents = _domain_agents(domain)
+    for a in agents:
+        if covers(list(getattr(a, "reachable_networks", None) or []), ip):
+            return f"agent:{a.name}"
+    nets = server_reachable_networks() if server_networks is None else server_networks
+    return "server" if covers(nets, ip) else None
+
+
 def pick_executor(domain, targets, capability: str = "ping", *,
                   agents=None, pool=None, server_networks=None) -> RouteDecision:
     """Decide where a task touching `targets` (IP strings) runs.

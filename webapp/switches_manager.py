@@ -420,10 +420,13 @@ def assets_list():
     domain = _current_domain()
     if domain is None:
         return _no_domain_redirect()
+    from webapp import switch_discovery as sd
+
     assets = (SwitchAsset.query.filter_by(domain_id=domain.id)
               .order_by(SwitchAsset.is_active.desc(), SwitchAsset.ip).all())
+    by_id = {a.id: a for a in assets}
     default_cred = sa.default_credential(domain.id)
-    rows = []
+    rows, pending = [], []
     for a in assets:
         if a.credential is not None and a.credential.domain_id == domain.id:
             cred_label = a.credential.name
@@ -431,9 +434,154 @@ def assets_list():
             cred_label = "Domain default"
         else:
             cred_label = "none"
-        rows.append({"asset": a, "cred_label": cred_label})
-    return render_template("switches/assets.html", domain=domain, rows=rows,
-                           default_cred=default_cred)
+        via = by_id.get(a.discovered_via_asset_id) if a.source == "discovered" else None
+        row = {"asset": a, "cred_label": cred_label,
+               "via": (via.name or via.ip) if via is not None else "",
+               "via_ip": via.ip if via is not None else ""}
+        (pending if a.source == "discovered" and a.discovery_state == "pending" else rows).append(row)
+
+    # Discovery watcher / one-off summary (`?discovery_job=<id>`).
+    discovery_job, discovery_report = None, None
+    job_id = (request.args.get("discovery_job") or "").strip()
+    if job_id:
+        discovery_job = sd.get_status(job_id, user_email=_user_email())
+        if discovery_job is None or discovery_job.get("kind") != "discovery":
+            discovery_job = None
+        elif discovery_job["state"] == "done":
+            discovery_report = sd.consume_report(job_id, user_email=_user_email())
+        elif discovery_job["state"] == "failed":
+            flash(f"Discovery failed: {discovery_job.get('error')}", "danger")
+            discovery_job = None
+    return render_template("switches/assets.html", domain=domain, rows=rows, pending=pending,
+                           default_cred=default_cred, discovery_job=discovery_job,
+                           discovery_job_id=job_id, discovery_report=discovery_report)
+
+
+# ── Discovery from seeds (switch platform layer) ─────────────────────────
+
+@switches_bp.route("/assets/discover", methods=["POST"])
+@domain_admin_required
+def assets_discover():
+    """Breadth-first from the contactable switches through their LLDP / CDP
+    neighbours; every unknown switch address becomes a PENDING discovered
+    asset — never contacted until approved (webapp/switch_discovery.py)."""
+    from webapp import switch_discovery as sd
+
+    domain = _current_domain()
+    if domain is None:
+        return _no_domain_redirect()
+    job_id = sd.start_discovery(domain=domain, user_email=_user_email(),
+                                refresh=request.form.get("refresh") == "1")
+    return redirect(url_for(_ASSET_LIST, discovery_job=job_id))
+
+
+@switches_bp.route("/assets/discovery/job/<job_id>")
+@domain_admin_required
+def assets_discovery_job(job_id):
+    from webapp import switch_discovery as sd
+    st = sd.get_status(job_id, user_email=_user_email())
+    if st is None or st.get("kind") != "discovery":
+        return jsonify({"ok": False, "error": "unknown job"}), 404
+    return jsonify({"ok": True, "state": st["state"], "progress": st.get("progress", 0),
+                    "total": st.get("total", 0), "log_tail": st.get("log_tail", [])[-10:],
+                    "error": st.get("error")})
+
+
+def _discovery_decide(domain, assets, action: str) -> None:
+    from shared.db import db
+    from webapp import switch_discovery as sd
+    if action == "approve":
+        # Approval lets the Domain's switch credential be sent, on first-use
+        # trust, to an address that came from an unauthenticated LLDP / CDP
+        # announcement — the same decision as pinning a host key, so it is
+        # Super Admin only. Domain Admins can discover and reject.
+        from webapp.auth_roles import is_super_admin
+        if not is_super_admin():
+            flash("Only a Super Admin can approve a discovered switch.", "danger")
+            return
+    fn = sd.approve if action == "approve" else sd.reject
+    done, refused = [], []
+    for a in assets:
+        ok, msg = fn(domain, a, user_email=_user_email())
+        (done if ok else refused).append(msg)
+    db.session.commit()
+    if done:
+        flash(("Approved: " if action == "approve" else "Rejected: ") + "; ".join(done[:10])
+              + (f" (+{len(done) - 10} more)" if len(done) > 10 else ""), "success")
+    for msg in refused[:10]:
+        flash(f"Not {action}d: {msg}", "danger")
+
+
+@switches_bp.route("/assets/<int:asset_id>/approve", methods=["POST"], defaults={"action": "approve"})
+@switches_bp.route("/assets/<int:asset_id>/reject", methods=["POST"], defaults={"action": "reject"})
+@domain_admin_required
+def asset_discovery_decide(asset_id, action):
+    """Approve (Super Admin) / Reject (Domain Admin+) one discovered switch."""
+    domain = _current_domain()
+    if domain is None:
+        return _no_domain_redirect()
+    asset = _asset_for_domain(asset_id)
+    if asset is None:
+        flash("Switch not found.", "secondary")
+        return redirect(url_for(_ASSET_LIST))
+    _discovery_decide(domain, [asset], action)
+    return redirect(url_for(_ASSET_LIST))
+
+
+@switches_bp.route("/assets/discovery/bulk", methods=["POST"])
+@domain_admin_required
+def assets_discovery_bulk():
+    """Approve / Reject the ticked pending switches."""
+    action = request.form.get("action") or ""
+    if action not in ("approve", "reject"):
+        flash("Unknown action.", "danger")
+        return redirect(url_for(_ASSET_LIST))
+    domain = _current_domain()
+    if domain is None:
+        return _no_domain_redirect()
+    ids = []
+    for raw in request.form.getlist("asset_ids"):
+        try:
+            ids.append(int(raw))
+        except ValueError:
+            continue
+    assets = [a for a in (_asset_for_domain(i) for i in ids) if a is not None]
+    if not assets:
+        flash("Tick at least one pending switch.", "warning")
+        return redirect(url_for(_ASSET_LIST))
+    _discovery_decide(domain, assets, action)
+    return redirect(url_for(_ASSET_LIST))
+
+
+@switches_bp.route("/assets/suggest-roles", methods=["POST"])
+@domain_admin_required
+def assets_suggest_roles():
+    """Build the Domain's switch topology (NetSight ports, the switches' own
+    LLDP / CDP neighbours for the ones NetSight lacks) and suggest core / distribution / access on
+    every asset whose role an operator has not set."""
+    from webapp.switch_topology import suggest_roles
+
+    domain = _current_domain()
+    if domain is None:
+        return _no_domain_redirect()
+    try:
+        s = suggest_roles(domain, refresh=request.form.get("refresh") == "1",
+                          user_email=_user_email())
+    except Exception as exc:  # noqa: BLE001
+        log.exception("suggest roles failed for %s", domain.slug)
+        flash(f"Suggest roles failed: {str(exc)[:300]}", "danger")
+        return redirect(url_for(_ASSET_LIST))
+    topo = s["topology"]
+    own = sum(v for k, v in topo.items() if k not in ("netsight", "none", "cached", "fetched"))
+    flash("Roles suggested: %d core, %d distribution, %d access, %d unknown — %d changed, "
+          "%d set by an operator kept; %d dual-homed (redundant uplinks). Topology from NetSight "
+          "for %d switch(es), the switch's own neighbours over SSH (LLDP / CDP) for %d, none for %d."
+          % (s["core"], s["distribution"], s["access"], s["unknown"], s["changed"], s["kept"],
+             s.get("dual_homed", 0), topo.get("netsight", 0), own, topo.get("none", 0)),
+          "success" if s["core"] else "warning")
+    if s.get("netsight_error"):
+        flash(f"NetSight unavailable — topology came from SSH only: {s['netsight_error']}", "warning")
+    return redirect(url_for(_ASSET_LIST))
 
 
 @switches_bp.route("/assets/sync", methods=["POST"])
@@ -470,6 +618,8 @@ def _asset_form_defaults(asset=None) -> dict:
         "ssh_port": str(asset.ssh_port if asset else 22),
         "credential_id": str(asset.credential_id or "") if asset else "",
         "is_active": asset.is_active if asset else True,
+        "role": (asset.role or "") if asset else "",
+        "role_pinned": bool(asset and asset.role_source == "operator"),
     }
 
 
@@ -483,6 +633,12 @@ def _parse_asset_form(domain, asset=None):
               ("ip", "name", "vendor", "model", "os_family", "ssh_port", "credential_id")}
     values["is_active"] = f.get("is_active") == "1"
     errors = []
+    # Topology role — not a security boundary, any Domain Admin edits it.
+    from webapp.switch_topology import ROLES
+    values["_role"] = (f.get("role") or "").strip().lower()
+    values["_role_pinned"] = f.get("role_pinned") == "1"
+    if values["_role"] not in ("",) + ROLES:
+        errors.append("Unknown role.")
     try:
         values["ip"] = str(ipaddress.ip_address(values["ip"]))
     except ValueError:
@@ -534,8 +690,30 @@ def _parse_asset_form(domain, asset=None):
 def _asset_form_from_values(form, values) -> dict:
     out = dict(form)
     for k, v in values.items():
+        if k.startswith("_"):
+            continue
         out[k] = v if k == "is_active" else ("" if v is None else str(v))
+    out["role"] = values.get("_role", out.get("role", ""))
+    out["role_pinned"] = values.get("_role_pinned", out.get("role_pinned", False))
     return out
+
+
+def _apply_role(asset, values) -> str:
+    """Role from the asset form. A changed role, or the "pinned" box, makes
+    it the operator's (Suggest roles never overwrites it); "unknown" hands
+    the switch back to the suggestions. Returns an audit note."""
+    role, pinned = values.pop("_role", ""), values.pop("_role_pinned", False)
+    before = (asset.role or "", asset.role_source or "")
+    if not role:
+        asset.role, asset.role_source, asset.role_reason = "", "", ""
+    elif role != (asset.role or "") or pinned:
+        if (role, "operator") != before:
+            asset.role_reason = f"set by {_user_email() or 'an operator'}"[:255]
+        asset.role, asset.role_source = role, "operator"
+    elif asset.role_source == "operator":
+        asset.role_source = ""               # unpinned: the next suggestion may replace it
+    after = (asset.role or "", asset.role_source or "")
+    return "" if after == before else f" role {before[0] or '-'}/{before[1] or '-'} → {after[0] or '-'}/{after[1] or '-'}"
 
 
 @switches_bp.route("/assets/new", methods=["GET", "POST"])
@@ -559,7 +737,9 @@ def asset_new():
         else:
             new_key = values.pop("_host_key")
             values.pop("_host_key_clear")
+            role_values = {"_role": values.pop("_role"), "_role_pinned": values.pop("_role_pinned")}
             asset = SwitchAsset(domain_id=domain.id, source="manual", **values)
+            _apply_role(asset, role_values)
             if new_key:
                 asset.ssh_host_key, asset.ssh_host_key_source = new_key, "super_admin"
             db.session.add(asset)
@@ -597,25 +777,31 @@ def asset_edit(asset_id):
         else:
             before = f"{asset.ip} {asset.name!r} cred={asset.credential_id or 'default'}"
             new_key, clear_key = values.pop("_host_key"), values.pop("_host_key_clear")
+            role_values = {"_role": values.pop("_role"), "_role_pinned": values.pop("_role_pinned")}
             old_endpoint = (asset.ip, asset.ssh_port)
-            new_endpoint = ((asset.ip if asset.source == "netsight" else values["ip"]),
-                            values["ssh_port"])
+            # NetSight and discovered rows take their identity (IP) from their
+            # source — only the SSH port is editable, and only by a Super Admin.
+            locked = asset.source in ("netsight", "discovered")
+            new_endpoint = ((asset.ip if locked else values["ip"]), values["ssh_port"])
             from webapp.auth_roles import is_super_admin
             if (new_endpoint != old_endpoint and not is_super_admin()
-                    and (asset.ssh_host_key or asset.source == "netsight")):
+                    and (asset.ssh_host_key or locked)):
                 # Repointing a trusted switch (pinned key, or NetSight row that
                 # would be TOFU'd at the new endpoint) could route the switch
                 # credential to another host — Super Admin only.
                 flash("Only a Super Admin can change the IP or SSH port of a switch that has a "
-                      "pinned host key or is synced from NetSight.", "danger")
+                      "pinned host key, is synced from NetSight or was discovered.", "danger")
                 return render_template("switches/asset_form.html", domain=domain, asset=asset,
                                        form=form, credentials=_domain_credentials(domain),
                                        os_families=sa.OS_FAMILIES)
-            if asset.source == "netsight":
-                # Identity fields belong to NetSight on synced rows.
-                for k in ("ssh_port", "credential_id", "is_active"):
+            if locked:
+                # Identity fields belong to NetSight / to the discovery on these rows.
+                for k in ("ssh_port", "credential_id"):
                     setattr(asset, k, values[k])
-                if values["os_family"] != "unknown":
+                # A discovered switch is activated by Approve, never by the form.
+                if asset.source != "discovered":
+                    asset.is_active = values["is_active"]
+                if values["os_family"] != "unknown" or asset.source == "discovered":
                     asset.os_family = values["os_family"]
             else:
                 for k, v in values.items():
@@ -632,6 +818,7 @@ def asset_edit(asset_id):
             if new_key:
                 asset.ssh_host_key, asset.ssh_host_key_source = new_key, "super_admin"
                 key_note = " host key pinned"
+            key_note += _apply_role(asset, role_values)
             db.session.commit()
             audit("switches", "asset.update", target=asset.ip,
                   detail=f"was {before}; now {asset.name!r} ssh={asset.ssh_port} "
@@ -884,6 +1071,10 @@ def locate_host():
             flash("That locate run is no longer available (results are kept for 15 minutes).",
                   "secondary")
             return redirect(url_for("switches.locate_host"))
+        if job.get("kind") == "bulk" and job.get("scan_record_id"):
+            # Locate all lives on the scan's page (watcher + persisted columns).
+            return redirect(url_for("scan_history.detail", scan_id=job["scan_record_id"],
+                                    locate_job=job_id))
         if job["state"] == "done":
             report = lh.consume_report(job_id, user_email=_user_email())
         elif job["state"] == "failed":
@@ -891,17 +1082,15 @@ def locate_host():
             return redirect(url_for("switches.locate_host", mac=job.get("mac", ""),
                                     ip=job.get("ip", "")))
 
-    from webapp.models import SwitchAsset
-    from webapp.switch_assets import credential_for
-    assets = SwitchAsset.query.filter_by(domain_id=domain.id, is_active=True).all()
-    ready = sum(1 for a in assets if credential_for(a) is not None and a.os_family == "exos"
-                and (a.source == "netsight"
-                     or (a.ssh_host_key and a.ssh_host_key_source == "super_admin")))
+    from webapp.switch_objects import switch_targets
+    targets, _skipped, assets = switch_targets(domain.id)
+    cores = [t["name"] for t in targets.values() if t.get("role") == "core"]
     form = {"mac": (request.args.get("mac") or (job or {}).get("mac") or "").strip(),
-            "ip": (request.args.get("ip") or (job or {}).get("ip") or "").strip()}
+            "ip": (request.args.get("ip") or (job or {}).get("ip") or "").strip(),
+            "refresh": _refresh_requested()}
     return render_template("switches/locate.html", domain=domain, job=job, report=report,
-                           form=form, assets_ready=ready, assets_total=len(assets),
-                           unavailable=None)
+                           form=form, assets_ready=len(targets), assets_total=len(assets),
+                           cores=cores, unavailable=None)
 
 
 @switches_bp.route("/locate", methods=["POST"])
@@ -920,14 +1109,43 @@ def locate_host_start():
     scan_record_id = None
     raw = (request.form.get("scan_record_id") or "").strip()
     if raw.isdigit():
-        scan_record_id = int(raw)
+        from webapp.models import EngineScanRecord
+        # Persisting onto a scan host row is Domain-scoped: another Domain's
+        # scan id is ignored (the locate still runs, nothing is written).
+        if EngineScanRecord.query.filter_by(id=int(raw), domain_id=domain.id).first() is not None:
+            scan_record_id = int(raw)
     try:
         job_id = lh.start_locate(domain=domain, mac=mac, ip=ip, user_email=_user_email(),
-                                 scan_record_id=scan_record_id)
+                                 scan_record_id=scan_record_id,
+                                 refresh=request.form.get("refresh") == "1")
     except ValueError as exc:
         flash(str(exc), "danger")
         return redirect(url_for("switches.locate_host", mac=mac, ip=ip))
     return redirect(url_for("switches.locate_host", job=job_id))
+
+
+@switches_bp.route("/locate/bulk", methods=["POST"])
+@domain_admin_required
+def locate_host_bulk():
+    """Locate all — every host with a MAC of one scan record of the active
+    Domain. The watcher and the results live on the scan's page."""
+    from webapp import locate_host as lh
+
+    domain = _current_domain()
+    if domain is None:
+        return _no_domain_redirect()
+    raw = (request.form.get("scan_record_id") or "").strip()
+    if not raw.isdigit():
+        flash("No scan given.", "danger")
+        return redirect(url_for("scan_history.history"))
+    try:
+        job_id = lh.start_locate_bulk(domain=domain, scan_record_id=int(raw),
+                                      user_email=_user_email(),
+                                      refresh=request.form.get("refresh") == "1")
+    except ValueError as exc:
+        flash(str(exc), "warning")
+        return redirect(url_for("scan_history.detail", scan_id=int(raw)))
+    return redirect(url_for("scan_history.detail", scan_id=int(raw), locate_job=job_id))
 
 
 @switches_bp.route("/locate/job/<job_id>")
@@ -939,4 +1157,5 @@ def locate_host_job(job_id):
         return jsonify({"ok": False, "error": "unknown job"}), 404
     return jsonify({"ok": True, "state": status["state"], "progress": status["progress"],
                     "total": status["total"], "log_tail": status["log_tail"],
-                    "phase": status.get("phase"), "error": status["error"]})
+                    "phase": status.get("phase"), "phase_label": status.get("phase_label") or "",
+                    "kind": status.get("kind") or "single", "error": status["error"]})

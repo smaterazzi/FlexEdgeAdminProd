@@ -20,6 +20,20 @@
                     <i class="bi bi-arrow-repeat"></i> Sync from NetSight
                 </button>
             </form>
+            <form method="POST" action="{{ url_for('switches.assets_suggest_roles') }}" class="d-inline">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                <button type="submit" class="btn btn-sm btn-outline-success" id="suggest-roles"
+                        title="Build the switch topology (NetSight ports; the switches' own LLDP / CDP neighbours over SSH for switches NetSight lacks) and suggest core / distribution / access. Roles an operator set are kept.">
+                    <i class="bi bi-diagram-3"></i> Suggest roles
+                </button>
+            </form>
+            <form method="POST" action="{{ url_for('switches.assets_discover') }}" class="d-inline">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                <button type="submit" class="btn btn-sm btn-outline-warning" id="discover-switches"
+                        title="Ask every contactable switch for its LLDP / CDP neighbours and propose the unknown switches among them as pending — nothing is contacted before you approve it.">
+                    <i class="bi bi-binoculars"></i> Discover
+                </button>
+            </form>
             <a href="{{ url_for('switches.asset_new') }}" class="btn btn-sm btn-primary">
                 <i class="bi bi-plus-lg"></i> Add switch
             </a>
@@ -30,8 +44,13 @@
       <i class="bi bi-funnel"></i>
       Switches FlexEdge knows about in
       <strong>{{ domain.display_name if domain else '—' }}</strong> —
-      synced from NetSight (<span class="badge bg-info text-dark">netsight</span>) or added by hand
-      (<span class="badge bg-secondary">manual</span>). Switches NetSight stops reporting are kept but marked inactive.
+      synced from NetSight (<span class="badge bg-info text-dark">netsight</span>), added by hand
+      (<span class="badge bg-secondary">manual</span>) or <strong>discovered</strong> from the neighbour tables
+      of the switches FlexEdge can already reach (<span class="badge bg-warning text-dark">discovered</span> —
+      proposed as <em>pending</em> and never contacted until approved). Switches NetSight stops reporting are kept but marked inactive.
+      The <strong>role</strong> (core / distribution / access) is where Locate starts its walk: from the core switches down;
+      <span class="badge bg-dark border border-info text-info">dual-homed</span> marks a switch with redundant uplinks
+      to two or more switches above it (hover for the ports) — still access when nothing hangs below it.
       {% if default_cred %}
       Domain default credential: <strong>{{ default_cred.name }}</strong> ({{ default_cred.username }}).
       {% else %}
@@ -48,6 +67,104 @@
     {% endfor %}
     {% endwith %}
 
+    {% if discovery_job and discovery_job.state == 'running' %}
+    <div class="card bg-dark border-warning mb-3" id="discovery-watcher">
+        <div class="card-header small"><i class="bi bi-binoculars"></i> Discovering switches from their neighbours…
+            <span id="discovery-progress">{{ discovery_job.progress or 0 }} / {{ discovery_job.total or 1 }}</span></div>
+        <div class="card-body"><pre class="small mb-0" id="discovery-log">{{ (discovery_job.log_tail or [])|join('\n') }}</pre></div>
+    </div>
+    <script>
+    (function () {
+        function poll() {
+            fetch("{{ url_for('switches.assets_discovery_job', job_id=discovery_job_id) }}", {headers: {"Accept": "application/json"}})
+                .then(function (r) { return r.json(); })
+                .then(function (d) {
+                    if (!d.ok || d.state !== "running") { window.location.reload(); return; }
+                    document.getElementById("discovery-progress").textContent = d.progress + " / " + d.total;
+                    document.getElementById("discovery-log").textContent = (d.log_tail || []).join("\n");
+                    setTimeout(poll, 800);
+                }).catch(function () { setTimeout(poll, 2000); });
+        }
+        setTimeout(poll, 800);
+    })();
+    </script>
+    {% endif %}
+
+    {% if discovery_report %}{% set d = discovery_report %}
+    <div class="alert {{ 'alert-warning' if d.proposed else 'alert-secondary' }} small" id="discovery-summary">
+        <i class="bi bi-binoculars"></i>
+        <strong>Discovery:</strong> {{ d.seeds }} switch(es) asked, {{ d.switch_neighbors }} switch neighbour(s) announced,
+        <strong>{{ d.proposed|length }} new pending</strong>{% if d.proposed %} — approve them to continue: the next run
+        starts from the approved ones{% endif %}.
+        {% if d.no_mgmt %}{{ d.no_mgmt }} without a management address (not proposed).{% endif %}
+        {% if d.capped %}<span class="text-warning">Stopped at {{ d.max_new }} new switches — approve or reject, then run again.</span>{% endif %}
+        {% if d.errors %}<div class="mt-1">Not answered: {% for e in d.errors %}{{ e.name }} ({{ e.reason }}){{ '; ' if not loop.last }}{% endfor %}</div>{% endif %}
+    </div>
+    {% endif %}
+
+    {% if pending %}
+    <div class="card bg-dark border-warning mb-3" id="discovery-pending">
+        <div class="card-header small">
+            <i class="bi bi-hourglass-split text-warning"></i> <strong>{{ pending|length }} discovered switch(es) waiting for approval</strong>
+            — announced by a neighbour table (LLDP / CDP), which anything plugged into a switch port can fake. Approve only
+            addresses you recognise: an approved switch is contacted with the Domain's switch credential and its host key is
+            learned on first contact. Approval is refused for an address no agent of this Domain (or the server) is declared to reach.
+        </div>
+        <form method="POST" action="{{ url_for('switches.assets_discovery_bulk') }}" id="discovery-bulk-form">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <div class="table-responsive">
+                <table class="table table-sm table-dark mb-0 align-middle managed-table" id="discovery-pending-table"
+                       data-export-name="switch-discovery-pending">
+                    <thead><tr>
+                        <th data-no-sort data-no-export><input type="checkbox" class="form-check-input" id="pending-all"></th>
+                        <th data-sort-type="ip">IP</th><th>Name</th><th>Platform</th><th>OS</th>
+                        <th>Announced by</th><th>Port</th><th>Protocol</th><th data-sort-type="date">Proposed</th>
+                        <th data-no-sort data-no-export></th>
+                    </tr></thead>
+                    <tbody>
+                    {% for r in pending %}{% set a = r.asset %}
+                    <tr>
+                        <td><input type="checkbox" class="form-check-input js-pending" name="asset_ids" value="{{ a.id }}"></td>
+                        <td><code>{{ a.ip }}</code></td>
+                        <td>{{ a.name or '—' }}</td>
+                        <td class="small">{{ a.model or '—' }}</td>
+                        <td><span class="badge {{ 'bg-secondary' if a.os_family == 'unknown' else 'bg-primary' }}">{{ a.os_family }}</span></td>
+                        <td class="small">{{ r.via or '?' }} {% if r.via_ip %}<span class="text-muted">{{ r.via_ip }}</span>{% endif %}</td>
+                        <td><code>{{ a.discovered_via_port or '?' }}</code></td>
+                        <td>{{ (a.discovered_protocol or '?')|upper }}</td>
+                        <td class="small" data-sort-value="{{ a.created_at.isoformat() if a.created_at else '' }}">{{ a.created_at.strftime('%Y-%m-%d %H:%M') if a.created_at else '' }}</td>
+                        <td class="text-end text-nowrap">
+                            <button type="submit" class="btn btn-sm btn-outline-success" formaction="{{ url_for('switches.asset_discovery_decide', asset_id=a.id, action='approve') }}"
+                                    title="Approve (Super Admin) — the switch may then be contacted (TOFU on first contact)"><i class="bi bi-check-lg"></i> Approve</button>
+                            <button type="submit" class="btn btn-sm btn-outline-danger" formaction="{{ url_for('switches.asset_discovery_decide', asset_id=a.id, action='reject') }}"
+                                    title="Reject — never contacted, never proposed again"><i class="bi bi-x-lg"></i> Reject</button>
+                        </td>
+                    </tr>
+                    {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+            <div class="card-footer d-flex gap-2">
+                <button type="submit" name="action" value="approve" class="btn btn-sm btn-success" id="bulk-approve">
+                    <i class="bi bi-check2-all"></i> Approve selected</button>
+                <button type="submit" name="action" value="reject" class="btn btn-sm btn-outline-danger" id="bulk-reject">
+                    <i class="bi bi-x-lg"></i> Reject selected</button>
+            </div>
+        </form>
+    </div>
+    <script>
+    (function () {
+        var all = document.getElementById("pending-all");
+        if (all) { all.addEventListener("change", function () {
+            document.querySelectorAll(".js-pending").forEach(function (c) {
+                if (window.FERowFilter && !FERowFilter.visible(c.closest("tr"))) { return; }
+                c.checked = all.checked;
+            });
+        }); }
+    })();
+    </script>
+    {% endif %}
+
     {% if not rows %}
     <div class="alert alert-secondary">No switch assets yet. Sync from NetSight or add one manually.</div>
     {% else %}
@@ -61,6 +178,7 @@
                     <th>Vendor</th>
                     <th>Model</th>
                     <th>OS</th>
+                    <th>Role</th>
                     <th>Firmware</th>
                     <th>Serial</th>
                     <th data-sort-type="num">Ports</th>
@@ -81,12 +199,27 @@
                     <td>{{ a.vendor }}</td>
                     <td class="small">{{ a.model or '' }}</td>
                     <td><span class="badge {{ 'bg-secondary' if a.os_family == 'unknown' else 'bg-primary' }}">{{ a.os_family }}</span></td>
+                    {% set dual = a.dual_homed and a.role != 'core' %}
+                    <td class="small" data-export-value="{{ a.role or '' }}{% if a.role_source %} ({{ a.role_source }}){% endif %}{% if dual %}; dual-homed: {{ a.uplinks|map(attribute='name')|unique|join(' + ') }}{% endif %}"
+                        data-sort-value="{{ {'core': '1', 'distribution': '2', 'access': '3'}.get(a.role or '', '9') }}">
+                        {% if a.role %}
+                        <span class="badge {{ {'core': 'bg-danger', 'distribution': 'bg-warning text-dark', 'access': 'bg-success'}.get(a.role, 'bg-secondary') }}"
+                              title="{{ a.role_reason or '' }}">{{ a.role }}</span>
+                        {% if a.role_source == 'suggested' %}<span class="badge bg-dark border border-secondary" title="{{ a.role_reason or '' }}">suggested</span>
+                        {% elif a.role_source == 'operator' %}<i class="bi bi-pin-angle text-muted" title="{{ a.role_reason or 'set by an operator' }} — Suggest roles keeps it"></i>{% endif %}
+                        {% else %}<span class="text-muted" title="{{ a.role_reason or 'no role yet — Suggest roles' }}">—</span>{% endif %}
+                        {% if dual %}<span class="badge bg-dark border border-info text-info js-dual-homed"
+                              title="Redundant uplinks:{% for u in a.uplinks %} port {{ u.port or '?' }} → {{ u.name or u.ip }}{% if u.neighbor_port %} port {{ u.neighbor_port }}{% endif %}{{ ' ·' if not loop.last }}{% endfor %}">dual-homed</span>{% endif %}
+                    </td>
                     <td class="small">{{ a.firmware or '' }}</td>
                     <td class="small"><code>{{ a.serial or '' }}</code></td>
                     <td>{{ a.port_count if a.port_count is not none else '' }}</td>
                     <td class="small">{{ a.site or '' }}</td>
-                    <td data-export-value="{{ a.source }}">
+                    <td data-export-value="{{ a.source }}{% if a.discovery_state %} ({{ a.discovery_state }}){% endif %}">
                         {% if a.source == 'netsight' %}<span class="badge bg-info text-dark">netsight</span>
+                        {% elif a.source == 'discovered' %}<span class="badge bg-warning text-dark js-discovered"
+                              title="Announced by {{ r.via or '?' }} port {{ a.discovered_via_port or '?' }} ({{ (a.discovered_protocol or '?')|upper }})">discovered</span>
+                        {% if a.discovery_state == 'rejected' %}<span class="badge bg-danger">rejected</span>{% endif %}
                         {% else %}<span class="badge bg-secondary">manual</span>{% endif %}
                     </td>
                     <td data-export-value="{{ 'yes' if a.is_active else 'no' }}">

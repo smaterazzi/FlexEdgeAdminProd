@@ -22,12 +22,22 @@ never deletes: a switch Site Engine stops reporting is flipped
 """
 
 import logging
+import re
 from datetime import datetime, timezone
 
 log = logging.getLogger(__name__)
 
-OS_FAMILIES = ("exos", "voss", "isw", "unknown")
-VENDORS = ("extreme", "unknown")
+OS_FAMILIES = ("exos", "ios", "voss", "isw", "unknown")
+VENDORS = ("extreme", "cisco", "unknown")
+FAMILY_VENDOR = {"exos": "extreme", "voss": "extreme", "isw": "extreme", "ios": "cisco"}
+# What the asset form's OS-family select shows next to each value.
+OS_FAMILY_LABELS = {
+    "exos": "exos — ExtremeXOS / Switch Engine",
+    "ios": "ios — Cisco classic IOS 12.x (unverified)",
+    "voss": "voss — VOSS / Fabric Engine (no driver yet)",
+    "isw": "isw — Extreme ISW (no driver yet)",
+    "unknown": "unknown",
+}
 
 # Ordered: first match wins. "Switch Engine" is the XIQ-era name of EXOS,
 # "Fabric Engine" the XIQ-era name of VOSS.
@@ -39,12 +49,28 @@ _OS_MARKERS = (
     ("isw", "isw"),
 )
 
+# Cisco classic IOS (12.x on Catalyst): "Cisco IOS Software, C2960 Software
+# (…)" (12.2) or "Cisco Internetwork Operating System Software … IOS (tm)"
+# (12.1). IOS-XE ("IOS-XE Software", "IOS XE", Catalyst 9k / 3650 / 3850)
+# and NX-OS are different CLIs the ios driver does not claim → unknown.
+_CISCO_IOS_RE = re.compile(r"cisco ios software|cisco internetwork operating system software")
+_CISCO_NOT_CLASSIC_RE = re.compile(r"ios[\s\-_]?xe|nx-os|nxos|nexus|ios-xr|ios xr"
+                                   # IOS-XE 16+/17+ often has no "XE" in sysDescr: a
+                                   # bracketed release-train codename ("Cisco IOS Software
+                                   # [Everest], …") or a 16.x / 17.x version gives it away.
+                                   r"|cisco ios software \[|version 1[6-9]\.")
+
 
 def os_family_from_sysdescr(sys_descr: str) -> str:
     """Map a switch's sysDescr (or product/family text) to an OS family:
-    ``exos`` / ``voss`` / ``isw`` / ``unknown``. Case-insensitive."""
+    ``exos`` / ``ios`` / ``voss`` / ``isw`` / ``unknown``. Case-insensitive.
+    Cisco: classic IOS only — IOS-XE / NX-OS / IOS-XR stay ``unknown``."""
     text = (sys_descr or "").lower()
     if not text:
+        return "unknown"
+    if _CISCO_IOS_RE.search(text):
+        return "unknown" if _CISCO_NOT_CLASSIC_RE.search(text) else "ios"
+    if _CISCO_NOT_CLASSIC_RE.search(text) or text.startswith("cisco"):
         return "unknown"
     for marker, family in _OS_MARKERS:
         if marker in text:
@@ -54,9 +80,15 @@ def os_family_from_sysdescr(sys_descr: str) -> str:
 
 def vendor_from_sysdescr(sys_descr: str) -> str:
     """``extreme`` when the sysDescr identifies an Extreme OS family (or
-    names Extreme explicitly), else ``unknown``."""
+    names Extreme explicitly), ``cisco`` for anything Cisco, else
+    ``unknown``."""
     text = (sys_descr or "").lower()
-    if os_family_from_sysdescr(text) != "unknown" or "extreme" in text:
+    fam = os_family_from_sysdescr(text)
+    if fam in FAMILY_VENDOR:
+        return FAMILY_VENDOR[fam]
+    if "cisco" in text:
+        return "cisco"
+    if "extreme" in text:
         return "extreme"
     return "unknown"
 
@@ -86,7 +118,7 @@ def _classify(sys_descr: str, product: str, family: str) -> tuple[str, str]:
     for text in (sys_descr, product, family):
         fam = os_family_from_sysdescr(text)
         if fam != "unknown":
-            return "extreme", fam
+            return FAMILY_VENDOR.get(fam, "unknown"), fam
     joined = " ".join(t for t in (sys_descr, product, family) if t)
     return vendor_from_sysdescr(joined), "unknown"
 
@@ -161,6 +193,11 @@ def sync_from_netsight(domain) -> dict:
             fields = incoming
             if not asset.is_active:
                 fields = dict(fields, is_active=True)
+            if asset.source == "discovered":
+                # NetSight reports a switch discovery had proposed: NetSight is the
+                # stronger source (its IP comes from Site Engine) — the row becomes
+                # a NetSight row and leaves the approval queue.
+                fields = dict(fields, source="netsight", discovery_state="")
 
         changed = False
         for k, v in fields.items():

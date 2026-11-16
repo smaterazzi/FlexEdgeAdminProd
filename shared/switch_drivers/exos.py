@@ -22,6 +22,8 @@ import re
 from typing import Optional
 
 from . import normalise_mac
+from .contract import ContractDriver, Operation, capabilities_say_switch, cmd, neighbor, \
+    norm_poe_state, result_output
 
 # ---------------------------------------------------------------------------
 # shared regexes
@@ -93,11 +95,12 @@ def expand_port_list(text: str) -> list[str]:
 _FDB_FLAG_CHARS = set("dspnmixlLMBbvPTDhoSrXE")
 
 
-class ExosDriver:
+class ExosDriver(ContractDriver):
     """Extreme EXOS (ExtremeXOS 30.x) and Switch Engine (31.x / 32.x)."""
 
     os_family = "exos"
     aliases = ("switch-engine", "switchengine", "extremexos", "xos")
+    SAMPLE_PORT = "1:24"
 
     # command id -> CLI template. Args are validated before formatting so a
     # caller can never smuggle shell/CLI text through `**args`.
@@ -205,12 +208,21 @@ class ExosDriver:
         setting ("Enabled with  auto-speed sensing  auto-duplex"). 30.7 prints
         no LLDP line here, so `lldp` stays None (LLDP lives in
         `parse_lldp_port_detail`).
+
+        A port with a display string is headed `Port:<TAB>51(UPLINK-A):` —
+        `port` is the number, the parenthesised text the display string.
+        Link aggregation (lab capture of a core's LAG, 2026-10-28) is the
+        `Trunking:` line: `Master port with 2 members using algorithm …`
+        followed by `Members: 51-52` on the master, `Cfg master port is 51`
+        on the other members, `Load sharing is not enabled.` elsewhere →
+        `lag_role` ("master" | "member" | None), `lag_master`, `lag_members`.
         """
         d: dict = {
             "port": None, "description": None, "display_string": None, "type": None,
             "admin_state": None, "link_state": None, "speed": None, "duplex": None,
             "vlan_memberships": [], "lldp": None, "last_link_change": None,
             "mac_learning": None, "link_ups": None, "link_downs": None, "virtual_router": None,
+            "lag_role": None, "lag_master": None, "lag_members": [],
         }
         section = None
         for raw in (text or "").splitlines():
@@ -219,8 +231,29 @@ class ExosDriver:
                 continue
             low = line.lower()
             if low.startswith("port:"):
-                d["port"] = line.split(":", 1)[1].strip()
+                value = line.split(":", 1)[1].strip()
+                m = re.match(r"^(?P<port>[^\s(]+?)(?:\((?P<display>[^)]*)\))?:?$", value)
+                if m:
+                    d["port"] = m.group("port")
+                    if m.group("display") and d["display_string"] is None:
+                        d["description"] = d["display_string"] = m.group("display")
+                else:
+                    d["port"] = value
                 section = None
+                continue
+            if low.startswith("trunking:"):
+                value = line.split(":", 1)[1].strip()
+                vlow = value.lower()
+                m = re.search(r"master port is\s+(" + _PORT_TOKEN + r")", value, re.I)
+                if vlow.startswith("master port"):
+                    d["lag_role"], d["lag_master"] = "master", d["port"]
+                elif m:
+                    d["lag_role"], d["lag_master"] = "member", m.group(1)
+                section = None
+                continue
+            if low.startswith("members:") and d["lag_role"] == "master":
+                d["lag_members"] = [p for p in expand_port_list(line.split(":", 1)[1])
+                                    if _is_port(p)]
                 continue
             if low.startswith("virtual-router:"):
                 d["virtual_router"] = line.split(":", 1)[1].strip()
@@ -253,7 +286,7 @@ class ExosDriver:
             elif low.startswith("vlan cfg"):
                 section = "vlan"
                 continue
-            elif low.startswith("stp cfg") or low.startswith("protocol:") or low.startswith("trunking:"):
+            elif low.startswith("stp cfg") or low.startswith("protocol:"):
                 section = None
             elif low.startswith("learning:"):
                 d["mac_learning"] = line.split(":", 1)[1].strip()
@@ -329,6 +362,23 @@ class ExosDriver:
             })
         self._infer_port_numbers(rows)
         return rows
+
+    @staticmethod
+    def lag_masters(rows: list[dict]) -> dict:
+        """`{port: master_port}` for every LAG port of a parsed `show ports
+        information` table (`Load Master` column, e.g. `51 a` on both
+        members of the lab core's 51-52 LAG → {"51": "51", "52": "51"}).
+        The master maps to itself; rows whose port could not be numbered
+        are left out. `show fdb` reports a LAG's MACs on the master port,
+        `show lldp neighbors` on each member — this map is what lets the
+        two meet."""
+        out: dict = {}
+        for r in rows or []:
+            master = (r.get("load_master") or "").split()
+            if not master or not r.get("port") or not _is_port(master[0]):
+                continue
+            out[str(r["port"])] = master[0]
+        return out
 
     @staticmethod
     def _infer_port_numbers(rows: list[dict]) -> None:
@@ -747,3 +797,131 @@ class ExosDriver:
                 d["version"] = m.group(2)
                 continue
         return d
+
+    # =======================================================================
+    # Neutral contract (shared/switch_drivers/contract.py) — the only surface
+    # features use. Command ids are the runner's (SWITCH_COMMANDS["exos"]).
+    # =======================================================================
+
+    @staticmethod
+    def canon_port(name) -> Optional[str]:
+        """EXOS ports are kept as printed (`24`, `1:24` on a stack — a stack's
+        `1:24` is a different spelling from NetSight's `1:24` for a standalone
+        switch's `24`; that fold is a cross-source comparison, see
+        contract.generic_canon_port). None for anything that is not a port."""
+        s = str(name or "").strip()
+        return s if _is_port(s) else None
+
+    @staticmethod
+    def is_lag_port(port) -> bool:
+        return False            # a LAG is named by its master port, a physical port
+
+    @staticmethod
+    def _aging_seconds(text: str) -> Optional[int]:
+        for line in (text or "").splitlines():
+            if "fdb aging time:" in line.lower():
+                digits = "".join(ch for ch in line.split(":", 1)[1] if ch.isdigit())
+                return int(digits) if digits else None
+        return None
+
+    def _fdb_result(self, results: list) -> dict:
+        text = result_output(results[0] if results else {})
+        rows = []
+        for r in self.parse_fdb(text):
+            ports = [p for p in (r.get("ports") or []) if p]
+            rows.append({"mac": r["mac"], "port": r.get("port") or "", "ports": ports,
+                         "vlan_id": r.get("vlan_id"), "vlan_name": r.get("vlan_name") or "",
+                         "is_static": bool(r.get("is_static"))})
+        return {"rows": rows, "total": self.parse_fdb_total(text), "aging_s": self._aging_seconds(text)}
+
+    def op_fdb_lookup(self, mac) -> Operation:
+        m = normalise_mac(mac)
+        if m is None:
+            raise ValueError(f"invalid MAC: {mac!r}")
+        return Operation("fdb_lookup", (cmd("fdb_mac", mac=m),), self._fdb_result)
+
+    def op_fdb_table(self) -> Operation:
+        return Operation("fdb_table", (cmd("fdb_all"),), self._fdb_result)
+
+    def _port_arg(self, port) -> str:
+        p = self.canon_port(port)
+        if p is None:
+            raise ValueError(f"invalid EXOS port: {port!r}")
+        return p
+
+    def op_port_detail(self, port) -> Operation:
+        p = self._port_arg(port)
+
+        def parse(results):
+            d = self.parse_port_info_detail(result_output(results[0] if results else {}))
+            d["port"] = d.get("port") or p
+            link = (d.get("link_state") or "").strip().lower()
+            d["link_up"] = (link == "active") if link else None
+            admin = (d.get("admin_state") or "").strip().lower()
+            d["admin_enabled"] = True if admin.startswith("enabled") else (
+                False if admin.startswith("disabled") else None)
+            vl = d.get("vlan_memberships") or []
+            d["mode"] = "trunk" if any(v.get("tagged") for v in vl) else ("access" if vl else None)
+            return d
+        return Operation("port_detail", (cmd("port_info", port=p),), parse)
+
+    def op_poe_port(self, port) -> Operation:
+        p = self._port_arg(port)
+
+        def parse(results):
+            raw = self.parse_inline_power_port(result_output(results[0] if results else {}))
+            admin = raw.get("poe_admin")
+            return {"port": raw.get("port") or p,
+                    "state": norm_poe_state(raw.get("state")), "state_raw": raw.get("state"),
+                    "admin_enabled": (admin == "Enabled") if admin else None,
+                    "power_w": raw.get("power_w"), "max_w": raw.get("max_w"),
+                    "class": raw.get("class"), "priority": raw.get("priority"),
+                    "fault": raw.get("fault"), "device": None,
+                    "volts": raw.get("volts"), "current_ma": raw.get("current_ma")}
+        return Operation("poe_port", (cmd("poe_port", port=p),), parse)
+
+    def op_neighbors(self) -> Operation:
+        def parse(results):
+            out = []
+            for r in self.parse_lldp_neighbors(result_output(results[0] if results else {})):
+                out.append(neighbor(local_port=r.get("port"), protocol="lldp",
+                                    chassis_id=r.get("neighbor_chassis_id"),
+                                    system_name=r.get("neighbor_system_name"),
+                                    port_id=r.get("neighbor_port_id"), is_switch=None))
+            return {"neighbors": out, "protocols": {"lldp": "ok"}}
+        return Operation("neighbors", (cmd("lldp_neighbors"),), parse)
+
+    def op_port_neighbors(self, port) -> Operation:
+        p = self._port_arg(port)
+
+        def parse(results):
+            d = self.parse_lldp_port_detail(result_output(results[0] if results else {}))
+            out = []
+            if d.get("neighbor_count"):
+                caps = d.get("enabled_capabilities") or d.get("capabilities") or []
+                out.append(neighbor(local_port=d.get("port") or p, protocol="lldp",
+                                    chassis_id=d.get("chassis_id"), system_name=d.get("system_name"),
+                                    port_id=d.get("port_id"), port_desc=d.get("port_desc"),
+                                    mgmt_addresses=d.get("mgmt_addresses"), capabilities=caps,
+                                    system_desc=d.get("system_desc"),
+                                    is_switch=capabilities_say_switch(caps)))
+            return {"port": p, "neighbors": out, "protocols": {"lldp": "ok"}}
+        return Operation("port_neighbors", (cmd("lldp_port_detail", port=p),), parse)
+
+    def op_lags(self) -> Operation:
+        def parse(results):
+            rows = self.parse_ports_information(result_output(results[0] if results else {}))
+            return {"lags": self.lag_masters(rows)}
+        return Operation("lags", (cmd("ports_info_all"),), parse)
+
+    def op_identity(self, full: bool = True) -> Operation:
+        """`show switch` (+ `show version` when `full`): model / SysName /
+        System MAC / booted version are in `show switch`, the serial only in
+        `show version`."""
+        commands = (cmd("switch_info"), cmd("version")) if full else (cmd("switch_info"),)
+
+        def parse(results):
+            d = self.parse_version("\n".join(result_output(r) for r in results))
+            return {"model": d.get("model"), "version": d.get("version"), "serial": d.get("serial"),
+                    "base_mac": d.get("system_mac"), "system_name": d.get("sysname")}
+        return Operation("identity", commands, parse)

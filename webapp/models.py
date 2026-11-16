@@ -1094,12 +1094,51 @@ class SwitchAsset(db.Model):
     credential_id = db.Column(db.Integer,
                               db.ForeignKey("switch_credentials.id", ondelete="SET NULL"),
                               nullable=True)                                 # NULL = Domain default
+    # Topology role (Locate redesign 2026-10-28, webapp/switch_topology.py):
+    # core | distribution | access | "" (unknown). Not a security boundary —
+    # Domain Admins edit it. role_source "operator" is never overwritten by
+    # "Suggest roles"; "suggested" rows carry the rule that fired in role_reason.
+    role = db.Column(db.String(16), default="", nullable=False)
+    role_source = db.Column(db.String(16), default="", nullable=False)        # suggested | operator | ""
+    role_reason = db.Column(db.String(255), default="", nullable=False)
+    # Upstream links (written by "Suggest roles" on every active asset, the
+    # operator-pinned ones too — cabling is a fact, not a decision): EVERY
+    # link to a switch one hop closer to the core, as JSON
+    # [{"ip", "name", "port", "neighbor_port"}]; "" = never computed.
+    # dual_homed = links to two or more DIFFERENT upstream switches
+    # (redundant uplinks) — still access when no switch hangs below it.
+    uplinks_json = db.Column(db.Text, default="", nullable=False)
+    dual_homed = db.Column(db.Boolean, default=False, nullable=False)
+    # Discovery from seeds (switch platform layer, 2026-11-16 —
+    # webapp/switch_discovery.py). source='discovered' rows were announced by
+    # a seed's neighbour table (LLDP / CDP — unauthenticated, so a rogue
+    # device can announce anything): they are created inactive in state
+    # "pending" and are NEVER contacted until a Domain Admin approves them
+    # ("approved" — then TOFU on first contact like a NetSight row);
+    # "rejected" IPs are remembered and never proposed again. "" for the
+    # other sources. discovered_via_asset_id is a soft reference (no FK —
+    # the announcing switch may be deleted later; the text stays readable).
+    discovered_via_asset_id = db.Column(db.Integer, nullable=True)
+    discovered_via_port = db.Column(db.String(64), default="", nullable=False)
+    discovered_protocol = db.Column(db.String(8), default="", nullable=False)   # lldp | cdp
+    discovery_state = db.Column(db.String(16), default="", nullable=False)       # pending | approved | rejected | ""
     last_seen_at = db.Column(db.DateTime, nullable=True)
     created_at = db.Column(db.DateTime, default=_utcnow, nullable=False)
     updated_at = db.Column(db.DateTime, default=_utcnow, onupdate=_utcnow, nullable=False)
 
     domain = db.relationship("Domain", foreign_keys=[domain_id])
     credential = db.relationship("SwitchCredential", foreign_keys=[credential_id])
+
+    @property
+    def uplinks(self) -> list:
+        """`uplinks_json` parsed — [] when never computed or unreadable."""
+        try:
+            data = json.loads(self.uplinks_json or "[]")
+        except (TypeError, ValueError):
+            return []
+        if not isinstance(data, list):
+            return []
+        return [u for u in data if isinstance(u, dict) and u.get("ip")]
 
     def __repr__(self):
         return (f"<SwitchAsset #{self.id} {self.ip} {self.name!r} {self.vendor}/{self.os_family} "
@@ -1221,6 +1260,18 @@ class EngineScanHost(db.Model):
     hostname = db.Column(db.String(255), default="", nullable=False)
     open_ports_csv = db.Column(db.Text, default="", nullable=False)
     closed_ports_csv = db.Column(db.Text, default="", nullable=False)
+    # Where the host was found on the switches (Locate / Locate all,
+    # webapp/locate_host.py, 2026-10-28). located_at = when switch_* were
+    # determined; locate_note = the latest outcome ("ambiguous: …", "not in
+    # any FDB at …" — a later miss keeps the earlier location).
+    switch_ip = db.Column(db.String(45), default="", nullable=False)
+    switch_name = db.Column(db.String(255), default="", nullable=False)
+    switch_port = db.Column(db.String(32), default="", nullable=False)
+    switch_vlan = db.Column(db.String(64), default="", nullable=False)        # "10 (Cameras)"
+    poe_state = db.Column(db.String(32), default="", nullable=False)
+    poe_power_w = db.Column(db.Float, nullable=True)
+    located_at = db.Column(db.DateTime, nullable=True)
+    locate_note = db.Column(db.String(255), default="", nullable=False)
 
     scan = db.relationship("EngineScanRecord", back_populates="hosts")
 

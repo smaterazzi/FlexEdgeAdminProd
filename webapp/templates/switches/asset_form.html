@@ -29,16 +29,27 @@
             <span class="badge bg-secondary">{{ domain.display_name }}</span> <code class="small">{{ domain.slug }}</code>
             {% if asset and asset.source == 'netsight' %}
             <span class="badge bg-info text-dark ms-2">netsight</span>
+            {% elif asset and asset.source == 'discovered' %}
+            <span class="badge bg-warning text-dark ms-2">discovered · {{ asset.discovery_state }}</span>
             {% endif %}
         </div>
         <div class="card-body">
             {% if asset and asset.source == 'netsight' %}
             <div class="alert alert-info small py-2">
                 This switch is synced from NetSight: IP, name, vendor, model and firmware are refreshed on every sync.
-                Only SSH port, credential, active flag and (when unknown) the OS family are editable here.
+                Only SSH port, credential, role, active flag and (when unknown) the OS family are editable here.
             </div>
             {% endif %}
-            {% set synced = asset and asset.source == 'netsight' %}
+            {% if asset and asset.source == 'discovered' %}
+            <div class="alert alert-warning small py-2" id="discovered-note">
+                This switch was <strong>discovered</strong>: its address was announced over
+                {{ (asset.discovered_protocol or '?')|upper }} on port <code>{{ asset.discovered_via_port or '?' }}</code>
+                of another switch. LLDP / CDP are unauthenticated, so it is never contacted until it is approved on
+                Switch assets ({{ asset.discovery_state }}). The IP is locked; only SSH port (Super Admin), credential,
+                role and OS family are editable here.
+            </div>
+            {% endif %}
+            {% set synced = asset and asset.source in ('netsight', 'discovered') %}
             <form method="POST" autocomplete="off">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
 
@@ -61,7 +72,7 @@
                     <div class="col-md-4">
                         <label class="form-label">Vendor</label>
                         <input type="text" class="form-control bg-dark text-light border-secondary"
-                               name="vendor" value="{{ form.vendor }}" maxlength="32" placeholder="extreme"
+                               name="vendor" value="{{ form.vendor }}" maxlength="32" placeholder="extreme / cisco"
                                {% if synced %}readonly{% endif %}>
                     </div>
                     <div class="col-md-4">
@@ -77,7 +88,7 @@
                             <option value="{{ fam }}" {% if form.os_family == fam %}selected{% endif %}>{{ fam }}</option>
                             {% endfor %}
                         </select>
-                        <div class="form-text">exos = ExtremeXOS / Switch Engine · voss = VOSS / Fabric Engine · isw = ISW industrial.</div>
+                        <div class="form-text" id="os-family-hint">exos = ExtremeXOS / Switch Engine · ios = Cisco Catalyst classic IOS 12.x (driver unverified; not IOS-XE / NX-OS) · voss = VOSS / Fabric Engine · isw = ISW industrial (no driver yet: never queried).</div>
                     </div>
                 </div>
 
@@ -102,6 +113,35 @@
                     </div>
                 </div>
 
+                <div class="row g-3 mb-3 align-items-end">
+                    <div class="col-md-4">
+                        <label class="form-label" for="role">Role</label>
+                        <select class="form-select bg-dark text-light border-secondary" name="role" id="role">
+                            <option value="" {% if not form.role %}selected{% endif %}>unknown</option>
+                            {% for r in ('core', 'distribution', 'access') %}
+                            <option value="{{ r }}" {% if form.role == r %}selected{% endif %}>{{ r }}</option>
+                            {% endfor %}
+                        </select>
+                    </div>
+                    <div class="col-md-8">
+                        <div class="form-check">
+                            <input class="form-check-input" type="checkbox" name="role_pinned" value="1" id="role_pinned"
+                                   {% if form.role_pinned %}checked{% endif %}>
+                            <label class="form-check-label small" for="role_pinned">Pinned — <em>Suggest roles</em> never changes it
+                                (changing the role pins it too; "unknown" hands it back to the suggestions)</label>
+                        </div>
+                        {% if asset and asset.role_reason %}
+                        <div class="form-text">{% if asset.role_source == 'suggested' %}Suggested: {% endif %}{{ asset.role_reason }}</div>
+                        {% endif %}
+                        {% if asset and asset.uplinks and asset.role != 'core' %}
+                        <div class="form-text" id="asset-uplinks">Uplinks at the last <em>Suggest roles</em>{% if asset.dual_homed %}
+                            — <strong>redundant (dual-homed)</strong>{% endif %}:
+                            {% for u in asset.uplinks %}port {{ u.port or '?' }} → {{ u.name or u.ip }}{% if u.neighbor_port %} port {{ u.neighbor_port }}{% endif %}{{ ' · ' if not loop.last }}{% endfor %}</div>
+                        {% endif %}
+                    </div>
+                    <div class="col-12"><div class="form-text mt-0">Locate walks from the <strong>core</strong> switches down to the edge port. Not a security setting.</div></div>
+                </div>
+
                 <div class="form-check form-switch mb-3">
                     <input class="form-check-input" type="checkbox" name="is_active" value="1" id="is_active"
                            {% if form.is_active %}checked{% endif %}>
@@ -114,7 +154,7 @@
                     <pre class="small bg-black text-light p-2 border border-secondary rounded mb-1" style="white-space: pre-wrap; word-break: break-all;">{{ asset.ssh_host_key }}</pre>
                     {% else %}
                     <div class="small text-muted mb-1">Not pinned.
-                        {% if not asset or asset.source != 'netsight' %}Locate skips this switch until a key is pinned.{% else %}Learned automatically on first contact (NetSight-sourced).{% endif %}</div>
+                        {% if asset and asset.source == 'netsight' %}Learned automatically on first contact (NetSight-sourced).{% elif asset and asset.source == 'discovered' %}Learned automatically on first contact once the switch is approved.{% else %}Locate skips this switch until a key is pinned.{% endif %}</div>
                     {% endif %}
                     {% if is_super_admin %}
                     <input type="text" class="form-control bg-dark text-light border-secondary font-monospace small"

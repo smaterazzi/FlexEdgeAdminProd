@@ -23,12 +23,17 @@
     </div>
 
     <div class="text-muted small mb-3">
-        Asks every switch asset of <strong>{{ domain.display_name if domain else '—' }}</strong> over SSH where a
-        MAC is learned, then reads the port it sits on. Ports whose LLDP neighbour is another switch are reported
-        as <em>uplinks</em>; the remaining port is the <em>edge</em> — where the host is plugged in.
+        Walks the switches of <strong>{{ domain.display_name if domain else '—' }}</strong> from the core down:
+        asks the core switches over SSH where a MAC is learned, follows that port to the next switch (topology from
+        NetSight, or the switch's own LLDP / CDP neighbours), and stops at the port with no switch behind it — the <em>edge</em>,
+        where the host is plugged in. A <em>dual-homed</em> switch (redundant uplinks to two switches above it) is
+        reached once, whichever uplink learned the MAC. Without core switches every switch is asked (sweep). FDB
+        answers younger than the Live cache tier (5 min) are reused.
         {% if domain %}
         <span class="ms-1">
-            {{ assets_ready }} of {{ assets_total }} active switch asset(s) can be queried (EXOS + credential; manual switches need a Super-Admin-pinned host key).
+            {{ assets_ready }} of {{ assets_total }} active switch asset(s) can be queried (a supported OS family + credential; manual switches need a Super-Admin-pinned host key).
+            {% if cores %}Core: {{ cores|join(', ') }}.{% else %}<span class="text-warning">No switch has the role core — Locate sweeps every switch; set roles on
+            <a href="{{ url_for('switches.assets_list') }}">Switch assets</a> (Suggest roles).</span>{% endif %}
         </span>
         {% endif %}
     </div>
@@ -62,6 +67,12 @@
                 <button class="btn btn-success" {% if not assets_ready %}disabled title="No switch asset with a credential and a supported OS"{% endif %}>
                     <i class="bi bi-geo-alt"></i> Locate
                 </button>
+                <div class="form-check mt-1">
+                    <input class="form-check-input" type="checkbox" name="refresh" value="1" id="locate-refresh"
+                           {% if form.refresh %}checked{% endif %}>
+                    <label class="form-check-label small" for="locate-refresh"
+                           title="Ignore cached FDB answers and topology — ask the switches and NetSight again">Refresh from switches</label>
+                </div>
             </div>
         </div>
         {% if not assets_ready %}
@@ -78,7 +89,7 @@
          data-status-url="{{ url_for('switches.locate_host_job', job_id=job.scan_id) }}"
          data-done-url="{{ url_for('switches.locate_host', job=job.scan_id) }}">
         <div class="card-header"><i class="bi bi-geo-alt"></i> Locating <code>{{ job.mac }}</code>…
-            <span class="text-muted small ms-2" id="locate-phase">phase 1 — FDB lookup</span></div>
+            <span class="text-muted small ms-2" id="locate-phase">{{ job.phase_label or 'walk' }}</span></div>
         <div class="card-body">
             <div class="progress mb-2" style="height: 18px;">
                 <div class="progress-bar progress-bar-striped progress-bar-animated" id="locate-bar" style="width: 0%">0%</div>
@@ -94,11 +105,51 @@
         <h5 class="mb-0"><code>{{ report.mac }}</code></h5>
         {% if report.ip %}<code class="text-muted">{{ report.ip }}</code>{% endif %}
         {% if report.vendor %}<span class="badge bg-secondary">{{ report.vendor }}</span>{% endif %}
-        <span class="text-muted small">{{ report.queried }} switch(es) queried · {{ report.hits|length }} hit(s) · {{ report.elapsed_ms }} ms</span>
-        <a href="{{ url_for('switches.locate_host', mac=report.mac, ip=report.ip) }}" class="btn btn-sm btn-outline-secondary ms-auto">
-            <i class="bi bi-arrow-clockwise"></i> Locate again
-        </a>
+        <span class="badge {{ 'bg-info text-dark' if report.strategy == 'walk' else ('bg-secondary' if report.strategy == 'sweep' else 'bg-dark border border-info') }}"
+              id="locate-strategy" title="{{ report.method }}{% if report.fallback_reason %} — {{ report.fallback_reason }}{% endif %}">{{ report.strategy }}</span>
+        <span class="text-muted small">{{ report.queried }} switch(es) consulted · {{ report.hits|length }} hit(s) ·
+            FDB {{ report.fdb_live }} live / {{ report.fdb_cached }} cached{% if report.cache_age_s is not none %}
+            <span title="Oldest reused FDB answer">(cached · {{ report.cache_age_s // 60 if report.cache_age_s >= 60 else '<1' }} min ago)</span>{% endif %}
+            · {{ report.elapsed_ms }} ms</span>
+        <div class="ms-auto d-flex gap-1">
+            <form method="POST" action="{{ url_for('switches.locate_host_start') }}" class="d-inline">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                <input type="hidden" name="mac" value="{{ report.mac }}">
+                <input type="hidden" name="ip" value="{{ report.ip }}">
+                {% if report.scan_record_id %}<input type="hidden" name="scan_record_id" value="{{ report.scan_record_id }}">{% endif %}
+                <button class="btn btn-sm btn-outline-secondary" title="Locate again (cached FDB answers younger than the Live TTL are reused)">
+                    <i class="bi bi-geo-alt"></i> Locate again</button>
+                <button class="btn btn-sm btn-outline-info" name="refresh" value="1" id="locate-refresh-btn"
+                        title="Ask the switches again — ignore cached FDB answers and topology">
+                    <i class="bi bi-arrow-clockwise"></i> Refresh from switches</button>
+            </form>
+        </div>
     </div>
+    {% if report.method == 'sweep' and report.fallback_reason %}
+    <div class="text-muted small mb-2" id="locate-fallback"><i class="bi bi-info-circle"></i> Sweep: {{ report.fallback_reason }}.</div>
+    {% endif %}
+    {% if report.path %}
+    <div class="d-flex align-items-center flex-wrap gap-1 mb-2 small" id="locate-path">
+        <span class="text-muted me-1">Path:</span>
+        {% for p in report.path %}
+        <span class="border border-secondary rounded px-2 py-1">
+            <a href="{{ url_for('switches.switch_detail', ip=p.switch_ip) }}">{{ p.switch_name }}</a>
+            {% if p.role %}<span class="badge bg-secondary">{{ p.role }}</span>{% endif %}
+            {% if p.dual_homed %}<span class="badge bg-dark border border-info text-info js-dual-homed"
+                  title="Redundant uplinks:{% for u in p.uplinks %} port {{ u.port or '?' }} → {{ u.name }}{% if u.neighbor_port %} port {{ u.neighbor_port }}{% endif %}{{ ' ·' if not loop.last }}{% endfor %}">dual-homed</span>{% endif %}
+            {% if p.port %}port <code>{{ p.port }}</code>{% endif %}
+            {% if p.also_via %}<span class="d-block text-muted js-also-via" style="font-size: .8em">also via
+                {% for v in p.also_via %}{{ v.switch_name }} port {{ v.port }}{{ ', ' if not loop.last }}{% endfor %}</span>{% endif %}
+        </span>
+        {% if not loop.last %}<i class="bi bi-arrow-right text-muted"></i>{% endif %}
+        {% endfor %}
+        {% if report.hops %}<span class="text-muted ms-1">({{ report.hops }} hop{{ '' if report.hops == 1 else 's' }})</span>{% endif %}
+    </div>
+    {% endif %}
+    {% if report.persisted %}
+    <div class="text-muted small mb-2"><i class="bi bi-save"></i> Saved on {{ report.persisted }} host row(s) of
+        <a href="{{ url_for('scan_history.detail', scan_id=report.scan_record_id) }}">scan #{{ report.scan_record_id }}</a>.</div>
+    {% endif %}
 
     {% if edge %}
     <div class="card bg-dark border-success mb-3" id="edge-card">
@@ -122,14 +173,14 @@
                 </div>
                 <div class="col-md-3">
                     <div class="text-muted small">Description</div>
-                    <div>{{ (edge.port_info.description if edge.port_info else '') or '—' }}</div>
+                    <div>{{ (edge.port_detail.description if edge.port_detail else '') or '—' }}</div>
                 </div>
                 <div class="col-md-4">
                     <div class="text-muted small">Link</div>
-                    {% if edge.port_info %}
-                    <div>{{ edge.port_info.link_state or '—' }}{% if edge.port_info.speed %}, {{ edge.port_info.speed }}{% endif %}{% if edge.port_info.duplex %}, {{ edge.port_info.duplex }}{% endif %}</div>
-                    <div class="text-muted small">admin {{ edge.port_info.admin_state or '—' }}
-                        {% if edge.port_info.last_link_change %}· last change {{ edge.port_info.last_link_change }}{% endif %}</div>
+                    {% if edge.port_detail %}
+                    <div>{{ edge.port_detail.link_state or '—' }}{% if edge.port_detail.speed %}, {{ edge.port_detail.speed }}{% endif %}{% if edge.port_detail.duplex %}, {{ edge.port_detail.duplex }}{% endif %}</div>
+                    <div class="text-muted small">admin {{ edge.port_detail.admin_state or '—' }}
+                        {% if edge.port_detail.last_link_change %}· last change {{ edge.port_detail.last_link_change }}{% endif %}</div>
                     {% else %}<div class="text-muted">—</div>{% endif %}
                 </div>
                 <div class="col-md-4">
@@ -140,15 +191,32 @@
                     {% else %}<div class="text-muted">not a PoE port / no data</div>{% endif %}
                 </div>
                 <div class="col-md-4">
-                    <div class="text-muted small">LLDP neighbour</div>
-                    {% if edge.lldp %}
-                    <div>{{ edge.lldp.system_name or edge.lldp.chassis_id or '—' }}{% if edge.lldp.port_id %} <code>{{ edge.lldp.port_id }}</code>{% endif %}</div>
-                    <div class="text-muted small">{{ edge.lldp.mgmt_addresses|join(', ') }}{% if edge.lldp.port_desc %} · {{ edge.lldp.port_desc }}{% endif %}</div>
+                    {% set nb = edge.neighbor %}
+                    <div class="text-muted small" id="edge-neighbor-label">Neighbour{% if nb %} ({{ (nb.protocol or 'lldp')|upper }}){% endif %}</div>
+                    {% if nb %}
+                    <div>{{ nb.system_name or nb.chassis_id or '—' }}{% if nb.port_id %} <code>{{ nb.port_id }}</code>{% endif %}</div>
+                    <div class="text-muted small">{{ nb.mgmt_addresses|join(', ') }}{% if nb.platform %} · {{ nb.platform }}{% endif %}{% if nb.port_desc %} · {{ nb.port_desc }}{% endif %}</div>
                     {% else %}<div class="text-muted">none (a plain end device)</div>{% endif %}
                 </div>
             </div>
+            {% if edge.note %}<div class="small text-warning mt-2" id="edge-note"><i class="bi bi-info-circle"></i> {{ edge.note }}</div>{% endif %}
         </div>
     </div>
+    {% elif report.behind %}
+    {% set b = report.behind %}
+    <div class="card bg-dark border-warning mb-3" id="behind-card">
+        <div class="card-header"><i class="bi bi-diagram-3 text-warning"></i>
+            Behind port <code>{{ b.port }}</code> of <strong>{{ b.switch_name }}</strong> <span class="text-muted small">{{ b.switch_ip }}</span></div>
+        <div class="card-body small">
+            The MAC is learned on that port, but the next switch could not be walked:
+            <strong>{{ b.neighbor_name }}</strong>{% if b.neighbor_ip != b.neighbor_name %} <code>{{ b.neighbor_ip }}</code>{% endif %} — {{ b.reason }}.
+            {% if b.vlan_id or b.vlan_name %}<div class="text-muted">VLAN {{ b.vlan_id or '' }} {{ b.vlan_name or '' }}</div>{% endif %}
+        </div>
+    </div>
+    {% elif report.self_switch %}
+    <div class="alert alert-info" id="self-switch"><i class="bi bi-hdd-rack"></i>
+        <strong>This is the MAC of switch {{ report.self_switch.name }} ({{ report.self_switch.ip }}) itself.</strong>
+        A switch does not learn its own MAC on a port — the other switches see it on the link that leads to it.</div>
     {% elif report.edge_ambiguous %}
     <div class="alert alert-warning"><i class="bi bi-exclamation-triangle"></i>
         <strong>Several edge ports learned this MAC.</strong> The MAC is seen on more than one port with no
@@ -169,20 +237,22 @@
         <div class="card-header text-muted small">{% if edge %}Also seen on (uplinks / firewall ports){% else %}All hits{% endif %}</div>
         <div class="table-responsive">
             <table class="table table-sm table-dark mb-0 align-middle managed-table" id="locate-hits" data-export-name="locate-hits">
-                <thead><tr><th>Switch</th><th>Port</th><th>VLAN</th><th>Role</th><th>Description</th><th>Link</th><th>PoE</th><th>LLDP neighbour</th></tr></thead>
+                <thead><tr><th>Switch</th><th>Port</th><th>VLAN</th><th>Role</th><th>Description</th><th>Link</th><th>PoE</th><th>Neighbour</th></tr></thead>
                 <tbody>
                 {% for h in others %}
                 <tr>
                     <td><a href="{{ url_for('switches.switch_detail', ip=h.switch_ip) }}">{{ h.switch_name }}</a> <span class="text-muted small">{{ h.switch_ip }}</span></td>
                     <td><code>{{ h.port }}</code></td>
                     <td>{{ h.vlan_id if h.vlan_id else 'untagged' }}{% if h.vlan_name %} <span class="text-muted small">{{ h.vlan_name }}</span>{% endif %}</td>
-                    <td>{% if h.role == 'uplink' %}<span class="badge bg-secondary">uplink</span>
+                    <td data-export-value="{{ h.role }}{% if h.next_switch %} → {{ h.next_switch.name }}{% endif %}{% if h.note %} ({{ h.note }}){% endif %}">{% if h.role == 'uplink' %}<span class="badge bg-secondary">uplink</span>
                         {% elif h.role == 'firewall' %}<span class="badge bg-info text-dark">firewall</span>
-                        {% else %}<span class="badge bg-success">edge</span>{% endif %}</td>
-                    <td class="small">{{ (h.port_info.description if h.port_info else '') or '—' }}</td>
-                    <td class="small">{% if h.port_info %}{{ h.port_info.link_state or '—' }}{% if h.port_info.speed %}, {{ h.port_info.speed }}{% endif %}{% else %}—{% endif %}</td>
+                        {% else %}<span class="badge bg-success">edge</span>{% endif %}
+                        {% if h.next_switch %}<span class="small text-muted">→ {{ h.next_switch.name }}</span>{% if h.next_switch.unknown %} <span class="badge bg-warning text-dark">not in inventory</span>{% endif %}{% endif %}
+                        {% if h.note %}<div class="small text-muted">{{ h.note }}</div>{% endif %}</td>
+                    <td class="small">{{ (h.port_detail.description if h.port_detail else '') or '—' }}</td>
+                    <td class="small">{% if h.port_detail %}{{ h.port_detail.link_state or '—' }}{% if h.port_detail.speed %}, {{ h.port_detail.speed }}{% endif %}{% else %}—{% endif %}</td>
                     <td class="small">{% if h.poe and h.poe.state %}{{ h.poe.state }}{% if h.poe.power_w is not none %} · {{ h.poe.power_w }} W{% endif %}{% else %}—{% endif %}</td>
-                    <td class="small">{% if h.lldp %}{{ h.lldp.system_name or h.lldp.chassis_id }}{% if h.lldp.port_id %} <code>{{ h.lldp.port_id }}</code>{% endif %}{% else %}—{% endif %}</td>
+                    <td class="small" data-export-value="{% if h.neighbor %}{{ h.neighbor.system_name or h.neighbor.chassis_id }} ({{ (h.neighbor.protocol or 'lldp')|upper }}){% endif %}">{% if h.neighbor %}{{ h.neighbor.system_name or h.neighbor.chassis_id }}{% if h.neighbor.port_id %} <code>{{ h.neighbor.port_id }}</code>{% endif %} <span class="text-muted">({{ (h.neighbor.protocol or 'lldp')|upper }})</span>{% else %}—{% endif %}</td>
                 </tr>
                 {% endfor %}
                 </tbody>
@@ -224,7 +294,11 @@
         </ul>
     </details>
     {% endif %}
-    <div class="text-muted small">Results are kept in memory for 15 minutes and are not stored.</div>
+    {% if report.notes %}
+    <ul class="small text-muted mb-2">{% for n in report.notes %}<li>{{ n }}</li>{% endfor %}</ul>
+    {% endif %}
+    <div class="text-muted small">The report is kept in memory for 15 minutes; when the locate was started from a
+        scan row, the switch port is also saved on that row (Switch / Port / VLAN / PoE columns of the scan).</div>
     {% endif %}
 </div>
 
@@ -243,7 +317,7 @@
                 var pct = d.total ? Math.round(100 * d.progress / d.total) : 0;
                 bar.style.width = pct + "%"; bar.textContent = d.progress + " / " + d.total;
                 logEl.textContent = (d.log_tail || []).join("\n");
-                phaseEl.textContent = d.phase === 2 ? "phase 2 — port detail" : "phase 1 — FDB lookup";
+                phaseEl.textContent = d.phase_label || (d.phase === 2 ? "port detail" : "walk");
                 setTimeout(poll, 1000);
             })
             .catch(function () { setTimeout(poll, 3000); });

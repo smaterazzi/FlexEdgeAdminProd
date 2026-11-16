@@ -1296,26 +1296,28 @@ def log_settings():
     )
 
 
-# ── Cache settings (Loose / Quick refresh levels) ──────────────────────
+# ── Cache settings (Loose / Quick / Live refresh levels) ───────────────
 #
-# Two named TTL levels that the codebase passes to `cache_get_or_fetch`:
+# Three named TTL levels that the codebase passes to `cache_get_or_fetch`:
 #   * Loose refresh — for inventory data FlexEdge doesn't write
 #                     (engine list, cluster detail, policy list, ...).
 #   * Quick refresh — for data FlexEdge writes via the queue
 #                     (hosts/networks/services, policy rules, ...).
+#   * Live refresh  — for data that ages on the device itself
+#                     (switch FDB snapshots — EXOS ages MACs after 300 s).
 #
-# Defaults: Loose=24h, Quick=1h. Operator overrides are stored in
-# `platform_settings` keys `cache_ttl_loose_seconds` /
-# `cache_ttl_quick_seconds`. Reload is in-process via
-# `smc_cache.reload_ttl_settings()`.
+# Defaults: Loose=24h, Quick=1h, Live=5min. Operator overrides are stored
+# in `platform_settings` keys `cache_ttl_loose_seconds` /
+# `cache_ttl_quick_seconds` / `cache_ttl_live_seconds`. Reload is
+# in-process via `smc_cache.reload_ttl_settings()`.
 
 @admin_bp.route("/cache-settings", methods=["GET", "POST"])
 @super_admin_required
 def cache_settings():
     from shared.logging import set_setting
     from shared.smc_cache import (
-        LOOSE_REFRESH_TTL, QUICK_REFRESH_TTL, MAX_TTL,
-        get_loose_ttl, get_quick_ttl, reload_ttl_settings,
+        LIVE_REFRESH_TTL, LOOSE_REFRESH_TTL, QUICK_REFRESH_TTL, MAX_TTL,
+        get_live_ttl, get_loose_ttl, get_quick_ttl, reload_ttl_settings,
         stats as cache_stats,
     )
 
@@ -1325,13 +1327,15 @@ def cache_settings():
         action = (request.form.get("action") or "save").strip()
 
         if action == "reset":
-            # Wipe both overrides — defaults take effect again.
+            # Wipe the three overrides — defaults take effect again.
             set_setting("cache_ttl_loose_seconds", "", by_email=me_email)
             set_setting("cache_ttl_quick_seconds", "", by_email=me_email)
+            set_setting("cache_ttl_live_seconds", "", by_email=me_email)
             reload_ttl_settings()
             flash("Cache TTLs reset to defaults "
                   f"(Loose {LOOSE_REFRESH_TTL // 3600} h, "
-                  f"Quick {QUICK_REFRESH_TTL // 3600} h).", "success")
+                  f"Quick {QUICK_REFRESH_TTL // 3600} h, "
+                  f"Live {LIVE_REFRESH_TTL // 60} min).", "success")
             return redirect(url_for("admin.cache_settings"))
 
         # action == 'save'
@@ -1343,20 +1347,28 @@ def cache_settings():
             quick_h = float(request.form.get("quick_hours", "").strip() or "1")
         except ValueError:
             quick_h = 1
+        try:
+            live_m = float(request.form.get("live_minutes", "").strip()
+                           or str(LIVE_REFRESH_TTL // 60))
+        except ValueError:
+            live_m = LIVE_REFRESH_TTL // 60
 
         # Clamp into [1 min, 24 h] — same range smc_cache enforces.
         loose_s = max(60, min(int(loose_h * 3600), MAX_TTL))
         quick_s = max(60, min(int(quick_h * 3600), MAX_TTL))
+        live_s = max(60, min(int(live_m * 60), MAX_TTL))
 
         set_setting("cache_ttl_loose_seconds", str(loose_s), by_email=me_email)
         set_setting("cache_ttl_quick_seconds", str(quick_s), by_email=me_email)
+        set_setting("cache_ttl_live_seconds", str(live_s), by_email=me_email)
         reload_ttl_settings()
 
         flash(
             f"Saved. Loose refresh = {loose_s // 60} min "
             f"({loose_s / 3600:.2f} h); "
             f"Quick refresh = {quick_s // 60} min "
-            f"({quick_s / 3600:.2f} h). "
+            f"({quick_s / 3600:.2f} h); "
+            f"Live refresh = {live_s // 60} min ({live_s} s). "
             f"New values apply to NEWLY-created cache sections; restart "
             f"the app for full effect on already-active sections.",
             "success",
@@ -1367,8 +1379,10 @@ def cache_settings():
         "admin/cache_settings.html",
         loose_ttl=get_loose_ttl(),
         quick_ttl=get_quick_ttl(),
+        live_ttl=get_live_ttl(),
         loose_default=LOOSE_REFRESH_TTL,
         quick_default=QUICK_REFRESH_TTL,
+        live_default=LIVE_REFRESH_TTL,
         max_ttl=MAX_TTL,
         stats=cache_stats(),
     )
