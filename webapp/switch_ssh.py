@@ -33,13 +33,18 @@ from shared.agent_router import RouteDecision, pick_executor  # noqa: F401 (seam
 from shared.agent_secrets import issue_ref  # noqa: F401 (seam)
 from shared.logging import audit, register_feature  # noqa: F401 (seam)
 from shared.switch_ssh_runner import (  # noqa: F401 (seam)
-    DEFAULT_TIMEOUT_S, SWITCH_COMMANDS, SwitchCommandError, build_commands,
-    normalise_host_key, run_ssh_commands,
+    DEFAULT_ACTION_TIMEOUT_S, DEFAULT_TIMEOUT_S, SWITCH_COMMANDS, SwitchCommandError,
+    build_action_steps, build_commands, normalise_host_key, run_ssh_action, run_ssh_commands,
 )
 
 log = logging.getLogger(__name__)
 
 CAPABILITY = "switch-query"
+ACTION_CAPABILITY = "switch-action"
+# A queued switch-action task that an agent has not picked up within this
+# many seconds expires unrun — always shorter than the wait for its result,
+# so a task the server stopped waiting for can never start later.
+ACTION_TASK_TTL_S = 30
 AUDIT_FEATURE = "switches"
 
 # Idempotent — Workstream A registers the same feature; register_feature
@@ -243,3 +248,100 @@ def run_switch_commands(domain, asset_like, username: str, password: str, comman
         domain, asset_like, username, password, commands, os_family=os_family,
         host_key=host_key, tofu=tofu, timeout_s=timeout_s)
     return result
+
+
+# ── Port actions (WRITE path) ────────────────────────────────────────────
+
+def _action_outcome(state: str, stage: str, error: str, **extra) -> dict:
+    out = {"ok": False, "state": state, "stage": stage, "error": error, "sent_config": state == "unknown",
+           "lines": []}
+    out.update(extra)
+    return out
+
+
+def run_switch_action(domain, asset_like, username: str, password: str, steps: list, *,
+                      os_family: str, host_key: str,
+                      timeout_s: int = DEFAULT_ACTION_TIMEOUT_S) -> Tuple[dict, str]:
+    """Run ONE port action (`steps` of SWITCH_ACTION_COMMANDS) on a switch,
+    locally or on the Domain's agent that advertises `switch-action`.
+    Returns `(result, executor)` — `result` is the runner's dict
+    (`state` ∈ completed | cli_error | failed | unknown, `lines`, …) and is
+    ALWAYS returned, never raised, once anything may have been sent; it is
+    never retried. Raises SwitchUnavailable only when nothing was sent
+    (validation, missing pinned host key, router refusal)."""
+    host, port = _target_of(asset_like)
+    try:
+        built = build_action_steps(os_family, steps)
+        if not host:
+            raise SwitchCommandError("switch host required")
+    except SwitchCommandError as exc:
+        raise SwitchUnavailable("failed", str(exc), stage="command")
+    username = str(username or "").strip()
+    if not username or password is None:
+        raise SwitchUnavailable("failed", "a privileged credential is required", stage="auth")
+    key = normalise_host_key(host_key)
+    if not key:
+        raise SwitchUnavailable("refused", "port actions need a pinned SSH host key — they never "
+                                           "trust on first use", stage="connect")
+    try:
+        ip = _resolve(host)
+    except OSError as exc:
+        raise SwitchUnavailable("failed", f"cannot resolve {host}: {exc}", stage="connect")
+
+    decision = pick_executor(domain, [ip], ACTION_CAPABILITY)
+    if decision.kind == "refused":
+        raise SwitchUnavailable("refused", decision.reason)
+    where = _where(decision)
+    started = time.monotonic()
+    task_id = None
+    if decision.kind == "agent":
+        task = {
+            "type": ACTION_CAPABILITY, "host": host, "port": int(port), "username": username,
+            "os_family": os_family, "host_key": key,
+            "steps": [{"command_id": b["command_id"], "args": b["args"]} for b in built],
+            "secret_ref": issue_ref(str(password), agent_name=decision.agent_name),
+            "timeout": int(timeout_s), "ttl": ACTION_TASK_TTL_S,
+            # Never handed to an agent a second time (pool: failed, outcome
+            # unknown) and never restored after a server restart.
+            "no_requeue": True,
+        }
+        pool = get_pool()
+        try:
+            task_id = pool.enqueue(decision.agent_name, task)
+        except (KeyError, ValueError) as exc:
+            raise SwitchUnavailable("failed", f"could not enqueue on agent {decision.agent_name}: {exc}")
+        res = pool.wait_result(task_id, int(timeout_s) + ACTION_TASK_TTL_S + 15)
+        if res is None:
+            result = _action_outcome("unknown", "session", f"agent {decision.agent_name} did not "
+                                     f"report within the time limit (task {task_id}) — the action may "
+                                     f"have run")
+        else:
+            try:
+                result = json.loads(res.get("content") or "null")
+            except ValueError:
+                result = None
+            if not isinstance(result, dict) or "state" not in result:
+                data = res.get("data") if isinstance(res.get("data"), dict) else {}
+                stage = str(data.get("stage") or "")
+                # Without the runner's own account, only a refusal before the
+                # SSH session (expired in the queue, redeem, validation) is
+                # known to have sent nothing.
+                expired = "expired" in str(res.get("error") or "").lower()
+                nothing = expired or stage in ("command", "redeem", "connect", "auth", "privilege")
+                result = _action_outcome("failed" if nothing else "unknown", stage or "session",
+                                         f"agent {decision.agent_name}: {res.get('error') or 'no result'}")
+    else:
+        result = run_ssh_action(host, port, username, str(password), steps, host_key=key,
+                                timeout=int(timeout_s), os_family=os_family)
+    elapsed = int((time.monotonic() - started) * 1000)
+    state = str(result.get("state") or "unknown")
+    detail = f"{where} {elapsed}ms {len(built)} step(s) state={state}"
+    if result.get("error"):
+        detail += f" — {result.get('stage') + ': ' if result.get('stage') else ''}{result['error']}"
+    try:
+        audit(AUDIT_FEATURE, "ssh.action", target=f"{host}:{port} {os_family}", detail=detail[:480],
+              status="ok" if state == "completed" else "error", source_correlation_id=task_id,
+              domain_id=getattr(domain, "id", None))
+    except Exception:  # noqa: BLE001 — logging never breaks an action
+        pass
+    return result, where

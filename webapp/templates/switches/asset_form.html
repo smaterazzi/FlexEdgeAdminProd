@@ -102,7 +102,7 @@
                         <label class="form-label">SSH credential</label>
                         <select class="form-select bg-dark text-light border-secondary" name="credential_id">
                             <option value="" {% if not form.credential_id %}selected{% endif %}>Domain default</option>
-                            {% for c in credentials %}
+                            {% for c in credentials if not c.is_privileged %}
                             <option value="{{ c.id }}" {% if form.credential_id == c.id|string %}selected{% endif %}>
                                 {{ c.name }} ({{ c.username }}){% if c.is_default %} — default{% endif %}
                             </option>
@@ -110,6 +110,23 @@
                         </select>
                         <div class="form-text">Leave on "Domain default" unless this switch needs its own login.
                             <a href="{{ url_for('switches.credentials_list') }}">Manage credentials</a></div>
+                    </div>
+                </div>
+
+                <div class="row g-3 mb-3">
+                    <div class="col-md-8 offset-md-4">
+                        <label class="form-label">Privileged (action) credential</label>
+                        <select class="form-select bg-dark text-light border-secondary" name="action_credential_id"
+                                id="action-credential-select" {% if not is_super_admin %}disabled{% endif %}>
+                            <option value="" {% if not form.action_credential_id %}selected{% endif %}>Domain privileged default</option>
+                            {% for c in credentials if c.is_privileged %}
+                            <option value="{{ c.id }}" {% if form.action_credential_id == c.id|string %}selected{% endif %}>
+                                {{ c.name }} ({{ c.username }}){% if c.is_default %} — default{% endif %}
+                            </option>
+                            {% endfor %}
+                        </select>
+                        <div class="form-text">Used ONLY for port actions (shutdown, PoE cycle, VLAN …), never for reads.
+                            {% if not is_super_admin %}Only a Super Admin can change it.{% endif %}</div>
                     </div>
                 </div>
 

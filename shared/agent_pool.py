@@ -745,6 +745,15 @@ class AgentPool:
                 if t["agent"] == agent_name and t["state"] == "running"]
         for task in lost:
             changed += 1
+            if (task.get("task") or {}).get("no_requeue") is True:
+                # FlexEdge (port actions): a task that may have changed
+                # something is never run a second time — its outcome is
+                # unknown and the caller says so.
+                self._finish(task, "failed",
+                             {"ok": False, "error": "agent lost while running a no-requeue task "
+                                                    "— outcome unknown, not re-run",
+                              "data": {"state": "unknown", "stage": "session"}})
+                continue
             if task["requeued"] >= 1:
                 self._finish(task, "failed",
                              {"ok": False, "error": "agent lost twice while running the task"})
@@ -894,6 +903,8 @@ class AgentPool:
                 if not (isinstance(t, dict) and t.get("id") and t.get("agent") in known
                         and t.get("state") in ("queued", "running")):
                     continue
+                if (t.get("task") or {}).get("no_requeue") is True:
+                    continue    # nobody waits for it any more; never run it after a restart
                 rec = {"id": t["id"], "agent": t["agent"], "task": dict(t.get("task") or {}),
                        "state": t["state"], "attempts": int(t.get("attempts") or 0),
                        "requeued": int(t.get("requeued") or 0),

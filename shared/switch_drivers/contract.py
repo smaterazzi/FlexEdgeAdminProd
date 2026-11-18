@@ -78,9 +78,43 @@ Operations and their normalised results (every key always present; `None` =
       command where the full one needs two): `base_mac` and `system_name` are
       guaranteed, the rest may be None.
 
+  vlan_info(vlan_id)
+      {"vlan_id": int, "exists": bool|None, "name": str|None} — whether the
+      VLAN exists on the switch and its name (EXOS addresses VLANs by name in
+      config commands). None = the switch's answer could not be read.
+
 Every driver also provides `canon_port(name) -> str|None` (its canonical port
 spelling; None = not a port of this family) and `is_lag_port(port) -> bool`
 (a port name that is itself a LAG, e.g. IOS "Po1").
+
+ACTIONS (port actions, 2026-11-16) — the only operations that change a
+switch. They are SEPARATE from the read operations above: a read operation
+never returns a config command, and an action's config lines come from a
+separate runner allow-list (`SWITCH_ACTION_COMMANDS`, reached only through the
+runner's `run_ssh_action` and the agent's `switch-action` executor):
+
+    act = drv.action("port_set_admin", port="5", enabled=False)
+    act.summary         # "Shut down port 5"
+    act.reads           # {name: Operation} — extra READ operations the build
+                        # needs (VLAN existence, description …); run with the
+                        # read credential next to port_detail + poe_port
+    plan = act.build(pre)   # pre = {"port_detail", "poe", <read names>…} → ActionBuild
+    plan.refusal        # non-empty → refused, nothing is sent
+    plan.noop           # True → already in the requested state, nothing is sent
+    plan.steps          # [{"command_id", "args"}] — SWITCH_ACTION_COMMANDS ids, in order
+    plan.checks         # {step index: (label, parse)} — verification reads inside the session
+    plan.verify(parsed) # {label: parse(output)} → (ok, observed text)
+
+  poe_cycle(port)                       power off, verify, wait, restore the PRIOR admin mode, verify
+  port_set_admin(port, enabled)         shutdown / no shutdown
+  access_vlan_set(port, vlan_id)        access (untagged) VLAN of an access port
+  port_description_set(port, text)      "" clears it
+  trunk_vlan(port, vlan_id, add)        add / remove ONE VLAN of a trunk port's allowed list
+
+`drv.save_action()` builds the separate "save to startup configuration"
+session. A driver that cannot do an action declares it in
+`ACTION_UNSUPPORTED = {action: reason}`; `drv.action()` then raises
+`ActionUnsupported(reason)` (the UI shows the reason).
 """
 from __future__ import annotations
 
@@ -96,10 +130,14 @@ __all__ = [
     "split_results", "result_output", "result_cli_error", "capabilities_say_switch",
     "short_name", "norm_poe_state", "merge_neighbors", "neighbor", "ipv4_only",
     "check_shape", "generic_canon_port",
+    "ACTIONS", "Action", "ActionBuild", "ActionUnsupported", "step", "vlan_id_arg",
+    "description_arg", "DESCRIPTION_RE", "VLAN_ID_RE",
 ]
 
 OPERATIONS = ("fdb_lookup", "fdb_table", "port_detail", "poe_port", "neighbors",
-              "port_neighbors", "lags", "identity")
+              "port_neighbors", "lags", "identity", "vlan_info")
+
+ACTIONS = ("poe_cycle", "port_set_admin", "access_vlan_set", "port_description_set", "trunk_vlan")
 
 POE_STATES = ("delivering", "searching", "disabled", "fault", "denied")
 
@@ -124,19 +162,110 @@ SHAPES = {
     "port_neighbors": ("port", "neighbors", "protocols"),
     "lags": ("lags",),
     "identity": IDENTITY_KEYS,
+    "vlan_info": ("vlan_id", "exists", "name"),
 }
+
+# Argument checks for actions — `re.fullmatch`, never stripped: a value with
+# a leading / trailing space, a CR / LF, a quote, `?` or a control character
+# is refused, not cleaned (the same regexes guard the runner's table).
+VLAN_ID_RE = r"(?:[1-9][0-9]{0,2}|[1-3][0-9]{3}|40[0-8][0-9]|409[0-4])"
+DESCRIPTION_RE = r"[A-Za-z0-9_.:/@#+\-](?:[A-Za-z0-9 _.:/@#+\-]{0,62}[A-Za-z0-9_.:/@#+\-])?"
+
+
+class ActionUnsupported(ValueError):
+    """The driver cannot do this action (the reason is shown to operators)."""
+
+
+def vlan_id_arg(value) -> int:
+    s = str(value if value is not None else "")
+    if not re.fullmatch(VLAN_ID_RE, s):
+        raise ValueError(f"invalid VLAN id {value!r} (1-4094)")
+    return int(s)
+
+
+def description_arg(value) -> str:
+    """"" (clear) or a description of 1-64 characters from a conservative
+    set: letters, digits, space (not at either end) and `_ . : / @ # + -`."""
+    s = "" if value is None else str(value)
+    if s == "":
+        return ""
+    if not re.fullmatch(DESCRIPTION_RE, s):
+        raise ValueError("invalid description: 1-64 characters, letters, digits, spaces (not at "
+                         "either end) and _ . : / @ # + - only")
+    return s
+
+
+def bool_arg(value) -> bool:
+    if isinstance(value, bool):
+        return value
+    s = str(value).strip().lower()
+    if s in ("1", "true", "yes", "on", "enable", "enabled"):
+        return True
+    if s in ("0", "false", "no", "off", "disable", "disabled"):
+        return False
+    raise ValueError(f"invalid boolean {value!r}")
+
+
+def step(command_id: str, **args) -> dict:
+    """One runner action step spec (an id of SWITCH_ACTION_COMMANDS)."""
+    return {"command_id": command_id, "args": {k: str(v) for k, v in args.items()}}
+
+
+@dataclass(frozen=True)
+class ActionBuild:
+    """What an action turns into once the pre-state is known."""
+    steps: tuple = ()
+    noop: bool = False
+    refusal: str = ""
+    before: str = ""
+    after: str = ""
+    # {step index: (label, parse(output) -> dict)} — the in-session reads to verify on
+    checks: dict = field(default_factory=dict)
+    # {label: parsed} -> (ok, observed text)
+    verify: Optional[Callable[[dict], tuple]] = None
+
+    def step_list(self) -> list:
+        return [{"command_id": s["command_id"], "args": dict(s.get("args") or {})} for s in self.steps]
+
+
+@dataclass(frozen=True)
+class Action:
+    """A port action before its pre-state is known (see the module docstring)."""
+    name: str
+    port: str
+    params: dict
+    summary: str
+    build: Callable[[dict], ActionBuild]
+    reads: dict = field(default_factory=dict)
+    # Shown in red in the confirm dialog (the device on the port loses power / link).
+    danger: str = ""
 
 
 class ContractDriver:
-    """Mixin: `operation(name, **args)` dispatches to the driver's `op_<name>`."""
+    """Mixin: `operation(name, **args)` dispatches to the driver's `op_<name>`,
+    `action(name, **args)` to its `act_<name>`."""
 
     # A port this family accepts — the contract test builds its operations with it.
     SAMPLE_PORT = ""
+    # {action: reason} for actions this driver does not implement.
+    ACTION_UNSUPPORTED: dict = {}
 
     def operation(self, name: str, **args) -> "Operation":
         if name not in OPERATIONS:
             raise KeyError(f"unknown switch operation {name!r} (known: {', '.join(OPERATIONS)})")
         return getattr(self, "op_" + name)(**args)
+
+    def action(self, name: str, **args) -> Action:
+        if name not in ACTIONS:
+            raise KeyError(f"unknown switch action {name!r} (known: {', '.join(ACTIONS)})")
+        reason = self.ACTION_UNSUPPORTED.get(name)
+        if reason:
+            raise ActionUnsupported(reason)
+        return getattr(self, "act_" + name)(**args)
+
+    def action_support(self) -> dict:
+        """{action: None (supported) | reason}."""
+        return {a: (self.ACTION_UNSUPPORTED.get(a) or None) for a in ACTIONS}
 
 
 @dataclass(frozen=True)
@@ -359,4 +488,6 @@ def check_shape(op_name: str, value) -> list:
             problems.append("port_detail: list keys")
     if op_name == "lags" and not isinstance(value.get("lags"), dict):
         problems.append("lags: not a dict")
+    if op_name == "vlan_info" and value.get("exists") not in (True, False, None):
+        problems.append(f"vlan_info: exists {value.get('exists')!r}")
     return problems

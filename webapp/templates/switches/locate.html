@@ -200,6 +200,14 @@
                 </div>
             </div>
             {% if edge.note %}<div class="small text-warning mt-2" id="edge-note"><i class="bi bi-info-circle"></i> {{ edge.note }}</div>{% endif %}
+            {% if edge.asset_id %}
+            <div class="mt-2">
+                <a class="btn btn-sm btn-outline-warning" id="edge-port-actions"
+                   href="{{ url_for('switches.port_view', asset_id=edge.asset_id, port=edge.port) }}">
+                    <i class="bi bi-tools"></i> Port actions</a>
+                <span class="text-muted small ms-1">shutdown, PoE cycle, VLAN, description — through the Change Queue</span>
+            </div>
+            {% endif %}
         </div>
     </div>
     {% elif report.behind %}

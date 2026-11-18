@@ -18,7 +18,7 @@ import logging
 from flask import (Blueprint, abort, flash, g, jsonify, redirect, render_template, request,
                    session, url_for)
 
-from webapp.auth_roles import domain_admin_required
+from webapp.auth_roles import domain_admin_required, domain_operator_required
 
 log = logging.getLogger(__name__)
 
@@ -617,6 +617,7 @@ def _asset_form_defaults(asset=None) -> dict:
         "os_family": asset.os_family if asset else "unknown",
         "ssh_port": str(asset.ssh_port if asset else 22),
         "credential_id": str(asset.credential_id or "") if asset else "",
+        "action_credential_id": str(asset.action_credential_id or "") if asset else "",
         "is_active": asset.is_active if asset else True,
         "role": (asset.role or "") if asset else "",
         "role_pinned": bool(asset and asset.role_source == "operator"),
@@ -664,11 +665,31 @@ def _parse_asset_form(domain, asset=None):
             cred = _credential_for_domain(int(values["credential_id"]))
         except ValueError:
             cred = None
-        if cred is None:
-            errors.append("Pick a credential of this Domain (or leave it on the Domain default).")
+        if cred is None or cred.is_privileged:
+            errors.append("Pick a read credential of this Domain (or leave it on the Domain default) — "
+                          "a privileged credential is never used for reads.")
+            cred = None
         values["credential_id"] = cred.id if cred else None
     else:
         values["credential_id"] = None
+    # The privileged (action) credential: only a Super Admin binds it (it is
+    # the login that can change switches). Others keep the current binding.
+    from webapp.auth_roles import is_super_admin as _is_super
+    raw_action = (f.get("action_credential_id") or "").strip()
+    if _is_super():
+        if raw_action:
+            try:
+                acred = _credential_for_domain(int(raw_action))
+            except ValueError:
+                acred = None
+            if acred is None or not acred.is_privileged:
+                errors.append("Pick a privileged credential of this Domain for actions.")
+                acred = None
+            values["action_credential_id"] = acred.id if acred else None
+        else:
+            values["action_credential_id"] = None
+    else:
+        values["_keep_action_credential"] = True
     # Pinning a host key is what lets FlexEdge send a credential to a host, so
     # only a Super Admin may set it (a Domain Admin could otherwise pin a key of
     # a machine they control on a manual asset and collect the switch password).
@@ -737,6 +758,7 @@ def asset_new():
         else:
             new_key = values.pop("_host_key")
             values.pop("_host_key_clear")
+            values.pop("_keep_action_credential", None)
             role_values = {"_role": values.pop("_role"), "_role_pinned": values.pop("_role_pinned")}
             asset = SwitchAsset(domain_id=domain.id, source="manual", **values)
             _apply_role(asset, role_values)
@@ -777,6 +799,7 @@ def asset_edit(asset_id):
         else:
             before = f"{asset.ip} {asset.name!r} cred={asset.credential_id or 'default'}"
             new_key, clear_key = values.pop("_host_key"), values.pop("_host_key_clear")
+            values.pop("_keep_action_credential", None)
             role_values = {"_role": values.pop("_role"), "_role_pinned": values.pop("_role_pinned")}
             old_endpoint = (asset.ip, asset.ssh_port)
             # NetSight and discovered rows take their identity (IP) from their
@@ -796,8 +819,9 @@ def asset_edit(asset_id):
                                        os_families=sa.OS_FAMILIES)
             if locked:
                 # Identity fields belong to NetSight / to the discovery on these rows.
-                for k in ("ssh_port", "credential_id"):
-                    setattr(asset, k, values[k])
+                for k in ("ssh_port", "credential_id", "action_credential_id"):
+                    if k in values:
+                        setattr(asset, k, values[k])
                 # A discovered switch is activated by Approve, never by the form.
                 if asset.source != "discovered":
                     asset.is_active = values["is_active"]
@@ -822,7 +846,9 @@ def asset_edit(asset_id):
             db.session.commit()
             audit("switches", "asset.update", target=asset.ip,
                   detail=f"was {before}; now {asset.name!r} ssh={asset.ssh_port} "
-                         f"cred={asset.credential_id or 'default'} active={asset.is_active}{key_note}",
+                         f"cred={asset.credential_id or 'default'} "
+                         f"action_cred={asset.action_credential_id or 'default'} "
+                         f"active={asset.is_active}{key_note}",
                   domain_id=domain.id)
             flash(f"Switch {asset.ip} updated.", "success")
             return redirect(url_for(_ASSET_LIST))
@@ -865,8 +891,9 @@ def credentials_list():
     creds = _domain_credentials(domain)
     usage = {}
     for a in SwitchAsset.query.filter_by(domain_id=domain.id).all():
-        if a.credential_id:
-            usage[a.credential_id] = usage.get(a.credential_id, 0) + 1
+        for cid in (a.credential_id, a.action_credential_id):
+            if cid:
+                usage[cid] = usage.get(cid, 0) + 1
     return render_template("switches/credentials.html", domain=domain, credentials=creds,
                            usage=usage)
 
@@ -878,7 +905,19 @@ def _cred_form_defaults(cred=None) -> dict:
         "os_family": cred.os_family if cred else "",
         "notes": cred.notes if cred else "",
         "is_default": cred.is_default if cred else False,
+        "is_privileged": cred.is_privileged if cred else False,
     }
+
+
+_PRIVILEGED_SUPER_ONLY = ("Only a Super Admin can create, edit, delete or make default a privileged "
+                          "(action) credential — it is the login that can change switches.")
+
+
+def _privileged_guard(cred) -> bool:
+    """True when the current user may manage `cred` (a privileged
+    credential needs a Super Admin)."""
+    from webapp.auth_roles import is_super_admin
+    return not (cred is not None and cred.is_privileged and not is_super_admin())
 
 
 def _parse_cred_form(domain, cred=None):
@@ -891,6 +930,8 @@ def _parse_cred_form(domain, cred=None):
     values = {k: (f.get(k) or "").strip() for k in ("name", "username", "os_family", "notes")}
     values["name"], values["username"] = values["name"][:64], values["username"][:64]
     values["is_default"] = f.get("is_default") == "1"
+    # The kind is chosen at creation and never changes afterwards.
+    values["is_privileged"] = (f.get("is_privileged") == "1") if cred is None else cred.is_privileged
     password = f.get("password") or ""
     errors = []
     if not values["name"]:
@@ -913,9 +954,11 @@ def _parse_cred_form(domain, cred=None):
 
 
 def _set_default(domain, cred):
-    """Make `cred` the Domain's only default (enforced in code, not DB)."""
+    """Make `cred` the Domain's only default OF ITS KIND (read / privileged)
+    — enforced in code, not DB."""
     from webapp.models import SwitchCredential
-    for other in SwitchCredential.query.filter_by(domain_id=domain.id, is_default=True).all():
+    for other in SwitchCredential.query.filter_by(domain_id=domain.id, is_default=True,
+                                                  is_privileged=bool(cred.is_privileged)).all():
         if other.id != cred.id:
             other.is_default = False
     cred.is_default = True
@@ -936,21 +979,27 @@ def credential_new():
     if request.method == "POST":
         values, password, errors = _parse_cred_form(domain)
         form = {**form, **values}
+        from webapp.auth_roles import is_super_admin
+        if values["is_privileged"] and not is_super_admin():
+            errors.append(_PRIVILEGED_SUPER_ONLY)
         if errors:
             for e in errors:
                 flash(e, "danger")
         else:
             cred = SwitchCredential(domain_id=domain.id, name=values["name"],
                                     username=values["username"], os_family=values["os_family"],
-                                    notes=values["notes"], created_by_id=_user_id())
+                                    notes=values["notes"], created_by_id=_user_id(),
+                                    is_privileged=values["is_privileged"])
             cred.password = password
             db.session.add(cred)
             db.session.flush()
-            if values["is_default"] or sa.default_credential(domain.id) is None:
+            if values["is_default"] or sa.default_credential(
+                    domain.id, privileged=values["is_privileged"]) is None:
                 _set_default(domain, cred)
             db.session.commit()
             audit("switches", "credential.create", target=cred.name,
-                  detail=f"user={cred.username} os={cred.os_family or '-'} default={cred.is_default}",
+                  detail=f"user={cred.username} os={cred.os_family or '-'} default={cred.is_default} "
+                         f"privileged={cred.is_privileged}",
                   domain_id=domain.id)
             flash(f"Credential '{cred.name}' created.", "success")
             return redirect(url_for(_CRED_LIST))
@@ -971,6 +1020,9 @@ def credential_edit(cred_id):
     cred = _credential_for_domain(cred_id)
     if cred is None:
         flash("Credential not found.", "secondary")
+        return redirect(url_for(_CRED_LIST))
+    if not _privileged_guard(cred):
+        flash(_PRIVILEGED_SUPER_ONLY, "danger")
         return redirect(url_for(_CRED_LIST))
     form = _cred_form_defaults(cred)
     if request.method == "POST":
@@ -1011,10 +1063,16 @@ def credential_delete(cred_id):
     if cred is None:
         flash("Credential not found.", "secondary")
         return redirect(url_for(_CRED_LIST))
+    if not _privileged_guard(cred):
+        flash(_PRIVILEGED_SUPER_ONLY, "danger")
+        return redirect(url_for(_CRED_LIST))
     name = cred.name
     unbound = 0
     for a in SwitchAsset.query.filter_by(domain_id=domain.id, credential_id=cred.id).all():
         a.credential_id = None   # falls back to the Domain default
+        unbound += 1
+    for a in SwitchAsset.query.filter_by(domain_id=domain.id, action_credential_id=cred.id).all():
+        a.action_credential_id = None   # falls back to the Domain's privileged default
         unbound += 1
     db.session.delete(cred)
     db.session.commit()
@@ -1039,10 +1097,15 @@ def credential_make_default(cred_id):
     if cred is None:
         flash("Credential not found.", "secondary")
         return redirect(url_for(_CRED_LIST))
+    if not _privileged_guard(cred):
+        flash(_PRIVILEGED_SUPER_ONLY, "danger")
+        return redirect(url_for(_CRED_LIST))
     _set_default(domain, cred)
     db.session.commit()
-    audit("switches", "credential.default", target=cred.name, domain_id=domain.id)
-    flash(f"'{cred.name}' is now the Domain default credential.", "success")
+    audit("switches", "credential.default", target=cred.name,
+          detail=f"privileged={cred.is_privileged}", domain_id=domain.id)
+    flash(f"'{cred.name}' is now the Domain default "
+          f"{'privileged (action)' if cred.is_privileged else 'read'} credential.", "success")
     return redirect(url_for(_CRED_LIST))
 
 
@@ -1159,3 +1222,97 @@ def locate_host_job(job_id):
                     "total": status["total"], "log_tail": status["log_tail"],
                     "phase": status.get("phase"), "phase_label": status.get("phase_label") or "",
                     "kind": status.get("kind") or "single", "error": status["error"]})
+
+
+# ── Port actions (2026-11-16 — docs/Switches-PortActions.md) ─────────────
+#
+# Operator+ may REQUEST an action; it goes through the Change Queue
+# (webapp/switch_actions.py): queued for a Domain Admin's push, or pushed at
+# once for Domain Admin+ / the `switches` bypass. Eligibility is enforced
+# server-side on a fresh read, at request time and again at push time.
+
+def _port_redirect(asset_id, port):
+    return redirect(url_for("switches.port_view", asset_id=asset_id, port=port))
+
+
+@switches_bp.route("/assets/<int:asset_id>/ports")
+@domain_operator_required
+def port_pick(asset_id):
+    """Port picker for one switch (`?port=` jumps to the port page)."""
+    domain = _current_domain()
+    if domain is None:
+        return _no_domain_redirect()
+    asset = _asset_for_domain(asset_id)
+    if asset is None:
+        flash("Switch not found.", "secondary")
+        return redirect(url_for("changes.index"))
+    port = (request.args.get("port") or "").strip()
+    if port:
+        return _port_redirect(asset.id, port)
+    return render_template("switches/port.html", domain=domain, asset=asset, port="", view=None,
+                           will_run_now=False, recent=[], labels={})
+
+
+@switches_bp.route("/assets/<int:asset_id>/ports/<path:port>")
+@domain_operator_required
+def port_view(asset_id, port):
+    """One switch port: live detail (read credential) + the action panel."""
+    from webapp import switch_actions as sa_
+    domain = _current_domain()
+    if domain is None:
+        return _no_domain_redirect()
+    asset = _asset_for_domain(asset_id)
+    if asset is None:
+        flash("Switch not found.", "secondary")
+        return redirect(url_for("changes.index"))
+    view = sa_.preview(domain, asset, port, user_email=_user_email())
+    return render_template("switches/port.html", domain=domain, asset=asset, port=view["port"],
+                           view=view, will_run_now=sa_.will_run_now(),
+                           recent=sa_.recent_changes(domain.id, asset.id, view["port"]),
+                           labels=sa_.ACTION_LABELS)
+
+
+@switches_bp.route("/assets/<int:asset_id>/ports/<path:port>/action", methods=["POST"])
+@domain_operator_required
+def port_action(asset_id, port):
+    from webapp import switch_actions as sa_
+    domain = _current_domain()
+    if domain is None:
+        return _no_domain_redirect()
+    asset = _asset_for_domain(asset_id)
+    if asset is None:
+        flash("Switch not found.", "secondary")
+        return redirect(url_for("changes.index"))
+    action = (request.form.get("action") or "").strip()
+    params = sa_.parse_params(action, request.form)
+    save = request.form.get("save") == "1"
+    status, change, message = sa_.request_action(domain, asset, port, action, params, save=save,
+                                                 user_email=_user_email())
+    category = {"refused": "danger", "noop": "info", "queued": "warning", "applied": "success",
+                "push_failed": "danger"}.get(status, "secondary")
+    flash(message, category)
+    return _port_redirect(asset.id, port)
+
+
+@switches_bp.route("/actions/<int:change_id>/retry", methods=["POST"])
+@domain_operator_required
+def port_action_retry(change_id):
+    """Re-queue a FAILED port action (never automatic). The push re-runs the
+    whole pre-check on a fresh read — an already-applied change is a no-op."""
+    from shared.db import db
+    from webapp import switch_actions as sa_
+    from webapp.models import PendingChange
+    domain = _current_domain()
+    change = db.session.get(PendingChange, change_id)
+    # Same gate as the Change Queue's row actions: the requester or a Domain
+    # Admin+ of that Domain; anything else reads as "not found" and changes
+    # nothing. Whether the retry pushes is decided by the push rights
+    # (sa_.will_run_now) — an Operator's retry only re-queues it.
+    if domain is None or change is None or change.domain_id != domain.id \
+            or change.operation != sa_.OPERATION or not sa_.may_retry(change):
+        flash("Change not found.", "secondary")
+        return redirect(url_for("changes.index"))
+    status, change, message = sa_.retry(change)
+    flash(message, {"refused": "danger", "queued": "warning", "applied": "success",
+                    "push_failed": "danger"}.get(status, "secondary"))
+    return redirect(request.referrer or url_for("changes.index"))

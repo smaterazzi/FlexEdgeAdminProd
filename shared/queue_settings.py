@@ -78,6 +78,10 @@ _BYPASS_FEATURES: list[tuple[str, str]] = [
     # bypass behaviour is identical and operators reason about "cert ops"
     # as a single capability.
     ("letsencrypt",       "Let's Encrypt — cert request / renew / revoke"),
+    # Switch port actions (2026-11-16): shutdown / no shutdown, PoE cycle,
+    # access VLAN, description, trunk VLAN add / remove. Bypass = the user's
+    # actions run at once instead of waiting for a Domain Admin's push.
+    ("switches",          "Switches — port actions (shutdown, PoE cycle, VLAN, description)"),
 ]
 
 

@@ -94,6 +94,16 @@ def implements_contract(driver) -> bool:
         callable(getattr(driver, "canon_port", None)) and callable(getattr(driver, "is_lag_port", None))
 
 
+def implements_actions(driver) -> bool:
+    """True when `driver` implements every port action of the contract or
+    declares it unsupported (`ACTION_UNSUPPORTED[action] = reason`), plus
+    `save_action()`."""
+    from .contract import ACTIONS
+    unsupported = getattr(driver, "ACTION_UNSUPPORTED", {}) or {}
+    return all(callable(getattr(driver, "act_" + a, None)) or bool(unsupported.get(a))
+               for a in ACTIONS) and callable(getattr(driver, "save_action", None))
+
+
 def families() -> list:
     """The canonical os_family of every registered driver (aliases folded)."""
     return sorted({cls.os_family for cls in DRIVERS.values()})

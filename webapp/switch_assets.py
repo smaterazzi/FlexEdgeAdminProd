@@ -11,7 +11,11 @@ Two Domain-scoped tables (webapp/models.py):
   `ssh_host_key`) and an optional per-switch `credential_id`.
 - `switch_credentials` (`SwitchCredential`) — SSH logins, Fernet-encrypted
   password, one `is_default` per Domain. `credential_for(asset)` resolves
-  the per-switch override → Domain default → None.
+  the per-switch override → Domain default → None. Port actions (2026-11-16)
+  add PRIVILEGED credentials (`is_privileged`, Super Admin only) with their
+  own default and per-switch `action_credential_id`:
+  `credential_for(asset, purpose="action")` never falls back to a read
+  credential and reads never resolve a privileged one.
 
 Pure helpers (`os_family_from_sysdescr`, `vendor_from_sysdescr`) have no
 Flask dependency so they're unit-tested without an app. `sync_from_netsight`
@@ -224,20 +228,39 @@ def sync_from_netsight(domain) -> dict:
 
 # ── Credential resolution ────────────────────────────────────────────────
 
-def default_credential(domain_id: int):
+def default_credential(domain_id: int, *, privileged: bool = False):
+    """The Domain's default READ credential — or, with `privileged=True`, its
+    default privileged (action) credential. Each kind has its own default."""
     from webapp.models import SwitchCredential
     return (SwitchCredential.query
-            .filter_by(domain_id=domain_id, is_default=True)
+            .filter_by(domain_id=domain_id, is_default=True, is_privileged=bool(privileged))
             .order_by(SwitchCredential.id)
             .first())
 
 
-def credential_for(asset):
-    """The SSH credential to use for `asset`: its own binding, else the
-    Domain default, else None. Never crosses Domains."""
+def default_action_credential(domain_id: int):
+    return default_credential(domain_id, privileged=True)
+
+
+def credential_for(asset, purpose: str = "read"):
+    """The SSH credential to use for `asset`, never crossing Domains.
+
+    * `purpose="read"` (every read feature): the asset's own binding, else
+      the Domain's read default — a PRIVILEGED credential is never returned,
+      even if one were bound.
+    * `purpose="action"` (port actions only): the asset's action binding,
+      else the Domain's privileged default — NEVER a read credential (no
+      fallback), so None when the Domain has no privileged credential."""
     if asset is None:
         return None
+    if purpose == "action":
+        cred = getattr(asset, "action_credential", None)
+        if cred is not None and cred.domain_id == asset.domain_id and cred.is_privileged:
+            return cred
+        return default_action_credential(asset.domain_id)
+    if purpose != "read":
+        raise ValueError(f"unknown credential purpose {purpose!r}")
     cred = getattr(asset, "credential", None)
-    if cred is not None and cred.domain_id == asset.domain_id:
+    if cred is not None and cred.domain_id == asset.domain_id and not cred.is_privileged:
         return cred
     return default_credential(asset.domain_id)

@@ -60,7 +60,7 @@ from shared.switch_drivers import UnknownDriver, get_driver, implements_contract
 from shared.switch_drivers.contract import (
     generic_canon_port, result_cli_error, split_results,
 )
-from webapp.switch_ssh import SwitchUnavailable, run_switch_commands  # noqa: F401 (seam)
+from webapp.switch_ssh import SwitchUnavailable, run_switch_action, run_switch_commands  # noqa: F401 (seams)
 
 log = logging.getLogger(__name__)
 
@@ -79,6 +79,9 @@ __all__ = [
     "switch_fdb", "switch_fdb_lookup", "fdb_snapshot_cached", "fdb_hits", "switch_neighbors",
     "switch_identity", "switch_port_detail", "switch_port_details", "switch_poe",
     "invalidate_switch_cache", "elapsed_ms", "MANUAL_UNPINNED_REASON",
+    # port actions (WRITE path)
+    "actions_supported", "action_targets", "plan_action", "port_state", "run_action", "save_build",
+    "action_steps_text", "invalidate_switch", "ACTION_NAMES",
 ]
 
 
@@ -554,6 +557,171 @@ def switch_poe(domain_ref, target: dict, port: str, **kw) -> dict:
 def invalidate_switch_cache() -> int:
     """Drop every switch.* section (all Domains — keys are per switch IP)."""
     return sum(invalidate(s) for s in SECTIONS)
+
+
+def invalidate_switch(domain_id: int, switch_ip: str) -> int:
+    """Drop what is cached about ONE switch after it was changed: its FDB
+    snapshot, neighbours, identity and NetSight ports / VLANs; the per-MAC
+    lookups (keyed by MAC too) are dropped section-wide."""
+    n = 0
+    for section in ("switch.fdb", "switch.neighbors", "switch.identity", "netsight.ports",
+                    "netsight.vlans"):
+        n += invalidate(section, (domain_id, switch_ip))
+    n += invalidate("switch.fdb_mac")
+    return n
+
+
+# ── Port actions (WRITE path, 2026-11-16) ────────────────────────────────
+#
+# Features never touch a driver's action API or the action transport
+# directly — they go through these functions (webapp/switch_actions.py is the
+# Change Queue glue). Reads for an action use the READ credential through the
+# read path above; the action session uses the PRIVILEGED credential through
+# `webapp.switch_ssh.run_switch_action` (never retried, never TOFU).
+
+ACTION_NAMES = ("poe_cycle", "port_set_admin", "access_vlan_set", "port_description_set", "trunk_vlan")
+NO_ACTION_DRIVER_REASON = "no driver with port actions for this switch's OS family"
+
+
+def actions_supported(os_family: str) -> dict:
+    """{action: None (supported) | reason} for a family."""
+    try:
+        drv = _driver(os_family)
+        support = drv.action_support()
+    except (UnknownDriver, AttributeError):
+        return {a: NO_ACTION_DRIVER_REASON for a in ACTION_NAMES}
+    return {a: support.get(a) for a in ACTION_NAMES}
+
+
+def action_targets(asset):
+    """`(read_target, action_target, refusal)` for port actions on `asset`.
+
+    Both targets are plain dicts (like `switch_targets`); `refusal` is the
+    operator-facing reason when actions are impossible: the asset may not
+    be contacted at all (`contact_refusal`), is inactive, has no driver,
+    has NO PINNED host key (actions never trust on first use, whatever the
+    asset's source), or misses a read or a privileged credential. The
+    privileged password stays in `action_target` only."""
+    from webapp.switch_assets import credential_for
+
+    if asset is None:
+        return None, None, "switch not found"
+    if not asset.is_active:
+        return None, None, "the switch is inactive"
+    refusal = contact_refusal(asset)
+    if refusal:
+        return None, None, refusal
+    if not driver_supported(asset.os_family):
+        return None, None, f"no driver for os_family {asset.os_family or 'unknown'!r}"
+    if not asset.ssh_host_key:
+        return None, None, ("no pinned SSH host key — port actions never trust on first use; "
+                            "read the switch once (Locate / Discover learn the key of NetSight and "
+                            "approved switches) or have a Super Admin pin it")
+    read_cred = credential_for(asset)
+    if read_cred is None:
+        return None, None, "no read credential for this switch"
+    action_cred = credential_for(asset, purpose="action")
+    if action_cred is None:
+        return None, None, ("no privileged (action) credential for this switch — a Super Admin "
+                            "creates one on Switch credentials")
+    info = _asset_info(asset)
+    base = dict(info, ssh_port=asset.ssh_port or 22, host_key=asset.ssh_host_key, tofu_ok=False)
+    read_target = dict(base, username=read_cred.username, password=read_cred.password)
+    action_target = dict(base, username=action_cred.username, password=action_cred.password,
+                         credential_name=action_cred.name)
+    return read_target, action_target, None
+
+
+def plan_action(os_family: str, action: str, port: str, params: dict):
+    """The driver's `Action` for `action` on `port` (arguments validated).
+    Raises UnknownDriver, KeyError (unknown action), ValueError (bad
+    argument) or ActionUnsupported (a ValueError)."""
+    return _driver(os_family).action(action, port=port, **dict(params or {}))
+
+
+def port_state(domain_ref, read_target: dict, port: str, *, extra_reads: Optional[dict] = None,
+               user_email: str = "", correlation_id: Optional[str] = None) -> dict:
+    """A FRESH (never cached) read of one port with the READ credential, in
+    one session: port detail + PoE + the port's neighbours + the switch's
+    LAG map, plus an action's own pre-reads (`extra_reads` {name:
+    Operation}). Returns {"port", "port_detail", "poe", "neighbors",
+    "protocols", "lags", "is_lag_port", <extra names>…}. Raises SwitchUnavailable."""
+    fam = read_target["os_family"]
+    drv = _driver(fam)
+    port = canon_port(port, fam)
+    if drv.is_lag_port(port):
+        return {"port": port, "is_lag_port": True, "port_detail": {}, "poe": {}, "neighbors": [],
+                "protocols": {}, "lags": {}}
+    names = ["port_detail", "poe", "port_neighbors", "lags"]
+    ops = [drv.operation("port_detail", port=port), drv.operation("poe_port", port=port),
+           drv.operation("port_neighbors", port=port), drv.operation("lags")]
+    for name, op in (extra_reads or {}).items():
+        names.append(name)
+        ops.append(op)
+    out = run_ops(domain_ref, read_target, ops, user_email=user_email,
+                  correlation_id=correlation_id,
+                  timeout_s=min(180, 30 + 3 * sum(len(o.commands) for o in ops)))
+    res = dict(zip(names, out))
+    nb = res.pop("port_neighbors") or {}
+    res["neighbors"] = nb.get("neighbors") or []
+    res["protocols"] = nb.get("protocols") or {}
+    res["lags"] = (res.get("lags") or {}).get("lags") or {}
+    res["port"] = port
+    res["is_lag_port"] = False
+    return res
+
+
+def action_steps_text(os_family: str, steps: list) -> list:
+    """The CLI lines `steps` render to (for previews and the audit trail)."""
+    from shared.switch_ssh_runner import build_action_steps
+    return [b["command"] or "(pause)" for b in build_action_steps(os_family, steps)]
+
+
+def _verify(build, result: dict):
+    """(ok, observed) for a completed action session."""
+    lines = result.get("lines") or []
+    parsed = {}
+    for idx, (label, parse) in (build.checks or {}).items():
+        line = lines[idx] if idx < len(lines) else None
+        if line and line.get("sent"):
+            try:
+                parsed[label] = parse(line.get("output") or "")
+            except Exception:  # noqa: BLE001 — a parser never decides "ok" by crashing
+                parsed[label] = {}
+    if build.verify is None:
+        return False, "no verification"
+    try:
+        ok, observed = build.verify(parsed)
+    except Exception as exc:  # noqa: BLE001
+        return False, f"verification could not be evaluated: {exc}"
+    return bool(ok), str(observed)
+
+
+def run_action(domain_ref, action_target: dict, build) -> dict:
+    """Send one built action in ONE session with the PRIVILEGED credential
+    and verify it. Returns {"state", "stage", "error", "executor",
+    "lines": [{command, sent, output, error}], "verified": bool,
+    "observed": str}. Never retried. Raises SwitchUnavailable only when
+    nothing was sent."""
+    asset_like = SimpleNamespace(ip=action_target["ip"], ssh_port=action_target.get("ssh_port") or 22)
+    result, executor = run_switch_action(domain_ref, asset_like, action_target["username"],
+                                         action_target["password"], build.step_list(),
+                                         os_family=action_target["os_family"],
+                                         host_key=action_target.get("host_key") or "")
+    out = {"state": result.get("state") or "unknown", "stage": result.get("stage") or "",
+           "error": result.get("error") or "", "executor": executor,
+           "lines": [dict({k: ln.get(k) for k in ("command", "kind", "sent", "error")},
+                          output=str(ln.get("output") or "")[:2000])
+                     for ln in result.get("lines") or []],
+           "verified": False, "observed": ""}
+    if out["state"] == "completed":
+        out["verified"], out["observed"] = _verify(build, result)
+    return out
+
+
+def save_build(os_family: str):
+    """The driver's save-to-startup-config build (its own session)."""
+    return _driver(os_family).save_action()
 
 
 def elapsed_ms(started: float) -> int:

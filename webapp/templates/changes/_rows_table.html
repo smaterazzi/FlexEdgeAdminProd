@@ -30,7 +30,17 @@
         <span class="badge bg-secondary text-uppercase">{{ r.operation }}</span>
       </td>
       <td class="small">
-        {% if r.smc_object %}
+        {% if r.operation == 'switch_port_action' %}
+          {# Switch port action — compact summary + link to the port page. #}
+          {% set _sp = (r.payload_json or '{}') | from_json %}
+          <i class="bi bi-ethernet"></i>
+          <a href="{{ url_for('switches.port_view', asset_id=_sp.asset_id or 0, port=_sp.port or '-') }}">
+            <strong>{{ _sp.switch_name }}</strong> <code>{{ _sp.port }}</code></a>:
+          {{ _sp.summary }}
+          {% if _sp.save %}<span class="badge bg-info text-dark">+ save</span>{% endif %}
+          {% if _sp.danger %}<span class="badge bg-danger" title="{{ _sp.danger }}">disruptive</span>{% endif %}
+          <div class="text-muted" style="font-size:0.75rem;">{{ _sp.requested_before }} → {{ _sp.requested_after }}</div>
+        {% elif r.smc_object %}
           <strong>{{ r.smc_object.smc_type }}</strong>:
           {{ r.smc_object.smc_name }}
         {% else %}
@@ -112,6 +122,17 @@
           </form>
           {% endif %}
 
+          {# Retry a failed switch port action — never automatic; the push re-reads the port first. #}
+          {% if is_failed and r.operation == 'switch_port_action' and (is_mine or can_push_global) %}
+          <form method="POST" action="{{ url_for('switches.port_action_retry', change_id=r.id) }}"
+                onsubmit="return confirm('Retry change #{{ r.id }}? The port is read again first; an already-applied change is reported as nothing to do.');">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <button class="btn btn-sm btn-outline-warning py-0 px-2" title="Retry (re-checks the port first)">
+              <i class="bi bi-arrow-repeat"></i> Retry
+            </button>
+          </form>
+          {% endif %}
+
           {# Abort (own row OR admin+) #}
           {% if (is_queued or is_conflict) and (is_mine or can_push_global) %}
           <form method="POST" action="{{ url_for('changes.row_abort', change_id=r.id) }}"
@@ -178,6 +199,22 @@
             {% endfor %}
           </ol>
         </div>
+        {% endif %}
+        {% if r.operation == 'switch_port_action' %}
+          {% set _lr = _payload.last_result or {} %}
+          <div class="mb-2 small">
+            <strong>Switch lines</strong>
+            <span class="text-muted">— {% if _lr %}sent by {{ _lr.executor or '-' }} (saved: {{ _lr.saved or 'no' }}){% else %}planned at request time (re-planned on push){% endif %}:</span>
+            <ol class="mb-1 mt-1" style="font-size:0.8rem;">
+              {% for ln in (_lr.lines if _lr.lines is defined else []) %}
+              <li><code>{{ ln.command or '(pause)' }}</code>
+                {% if not ln.sent %}<span class="badge bg-secondary">not sent</span>{% endif %}
+                {% if ln.error %}<span class="badge bg-danger">{{ ln.error }}</span>{% endif %}</li>
+              {% else %}
+              {% for line in _payload.requested_lines or [] %}<li><code>{{ line }}</code></li>{% endfor %}
+              {% endfor %}
+            </ol>
+          </div>
         {% endif %}
         <div class="row small">
           <div class="col-md-6">

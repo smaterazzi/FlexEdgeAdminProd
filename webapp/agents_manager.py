@@ -38,7 +38,7 @@ from webapp.models import Domain, RemoteAgent, User
 log = logging.getLogger(__name__)
 
 AGENT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$")
-TASK_TYPES = ("ping", "netsight-query", "switch-query", "subnet-scan", "cancel")
+TASK_TYPES = ("ping", "netsight-query", "switch-query", "switch-action", "subnet-scan", "cancel")
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 _AGENT_SCRIPT = _REPO_ROOT / "agent" / "remote_agent.py"

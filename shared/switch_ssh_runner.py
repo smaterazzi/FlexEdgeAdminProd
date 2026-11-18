@@ -62,6 +62,7 @@ PORT_RE = r"^[0-9]{1,3}(:[0-9]{1,3})?$"
 MAC_CISCO_RE = r"^[0-9a-f]{4}(\.[0-9a-f]{4}){2}$"
 IOS_PORT_RE = (r"^(Fa|Gi|Te|Po|FastEthernet|GigabitEthernet|TenGigabitEthernet|Port-channel)"
                r"[0-9]{1,2}(/[0-9]{1,3}){0,2}$")
+VLAN_RE = r"^(?:[1-9][0-9]{0,2}|[1-3][0-9]{3}|40[0-8][0-9]|409[0-4])$"
 
 # {os_family: {command_id: (template, {arg: regex})}} — add families here
 # (and a FAMILY_PROFILES entry below).
@@ -77,6 +78,8 @@ SWITCH_COMMANDS = {
         "switch_info":      ("show switch", {}),
         "poe_summary":      ("show inline-power", {}),
         "ports_info_all":   ("show ports information", {}),
+        # VLAN id -> name (EXOS config commands address VLANs by name).
+        "vlans_all":        ("show vlan", {}),
     },
     # Cisco Catalyst classic IOS 12.1/12.2 (2950/2960/3550/3560/3750): read-only,
     # user EXEC level. The `*_legacy` ids are the older hyphenated spelling
@@ -98,6 +101,95 @@ SWITCH_COMMANDS = {
         "lldp_port_detail": ("show lldp neighbors {port} detail", {"port": IOS_PORT_RE}),
         "etherchannel":     ("show etherchannel summary", {}),
         "version":          ("show version", {}),
+        # Port actions' pre-reads (still read-only, user EXEC level).
+        "vlan_exists":      ("show vlan id {vlan}", {"vlan": VLAN_RE}),
+        "port_description": ("show interfaces {port} description", {"port": IOS_PORT_RE}),
+    },
+}
+
+# ── Port actions (WRITE path) ────────────────────────────────────────────
+#
+# A SEPARATE allow-list, reached only by `run_ssh_action` (and the agent's
+# `switch-action` executor). Nothing in SWITCH_COMMANDS changes a switch and
+# `build_command` / `run_ssh_commands` never look at this table, so a config
+# line cannot be sent through `switch-query`.
+#
+# {os_family: {command_id: (template, {arg: regex}, kind, mode)}}
+#   regex  matched with re.fullmatch on the value AS GIVEN (never stripped)
+#   kind   "config" — changes the switch; a CLI error stops the session
+#          "check"  — a read inside the session, captured for verification;
+#                     a CLI error is recorded but does not stop (a PoE cycle
+#                     must still restore power after a failed verify read)
+#          "pause"  — nothing sent; the runner waits ACTION_PAUSE_S
+#          "save"   — save to startup config; only ever the sole step of a session
+#   mode   the prompt that must be showing before the line is sent
+#          (profile["action_prompts"]): "exec" | "config" | "config_if" |
+#          "config_any" (config or config_if)
+ACTION_PORT_EXOS = r"[0-9]{1,3}(?::[0-9]{1,3})?"
+# No Port-channel: actions never touch a LAG.
+ACTION_PORT_IOS = (r"(?:Fa|Gi|Te|FastEthernet|GigabitEthernet|TenGigabitEthernet)"
+                   r"[0-9]{1,2}(?:/[0-9]{1,3}){0,2}")
+ACTION_VLAN_ID = r"(?:[1-9][0-9]{0,2}|[1-3][0-9]{3}|40[0-8][0-9]|409[0-4])"
+# EXOS VLAN names start with a letter; nothing that could close a quote,
+# start a comment or break the command line.
+ACTION_VLAN_NAME = r"[A-Za-z][A-Za-z0-9_.\-]{0,31}"
+# Descriptions: 1-64 chars, letters / digits / space (not at either end) and
+# _ . : / @ # + - only. No quotes, `?`, CR / LF or control characters.
+ACTION_TEXT = r"[A-Za-z0-9_.:/@#+\-](?:[A-Za-z0-9 _.:/@#+\-]{0,62}[A-Za-z0-9_.:/@#+\-])?"
+ACTION_PAUSE_S = 5
+# A prompt counts once the output has been quiet this long (a prompt-looking
+# line followed by more output is not the end of the answer).
+ACTION_QUIET_S = 0.2
+DEFAULT_ACTION_TIMEOUT_S = 90
+MAX_ACTION_STEPS = 32
+MAX_ACTION_PAUSES = 2
+
+SWITCH_ACTION_COMMANDS = {
+    # ExtremeXOS 30.x / Switch Engine — no config mode; every line at the
+    # admin prompt ("Name.N #"). UNVERIFIED against a device.
+    "exos": {
+        "cfg_poe_disable":       ("disable inline-power ports {port}", {"port": ACTION_PORT_EXOS}, "config", "exec"),
+        "cfg_poe_enable":        ("enable inline-power ports {port}", {"port": ACTION_PORT_EXOS}, "config", "exec"),
+        "cfg_port_disable":      ("disable ports {port}", {"port": ACTION_PORT_EXOS}, "config", "exec"),
+        "cfg_port_enable":       ("enable ports {port}", {"port": ACTION_PORT_EXOS}, "config", "exec"),
+        "cfg_vlan_add_untagged": ("configure vlan {vlan_name} add ports {port} untagged",
+                                  {"vlan_name": ACTION_VLAN_NAME, "port": ACTION_PORT_EXOS}, "config", "exec"),
+        "cfg_vlan_add_tagged":   ("configure vlan {vlan_name} add ports {port} tagged",
+                                  {"vlan_name": ACTION_VLAN_NAME, "port": ACTION_PORT_EXOS}, "config", "exec"),
+        "cfg_vlan_delete_port":  ("configure vlan {vlan_name} delete ports {port}",
+                                  {"vlan_name": ACTION_VLAN_NAME, "port": ACTION_PORT_EXOS}, "config", "exec"),
+        "cfg_description":       ('configure ports {port} description-string "{text}"',
+                                  {"port": ACTION_PORT_EXOS, "text": ACTION_TEXT}, "config", "exec"),
+        "cfg_description_clear": ("unconfigure ports {port} description-string",
+                                  {"port": ACTION_PORT_EXOS}, "config", "exec"),
+        "chk_port_info":         ("show ports {port} information detail", {"port": ACTION_PORT_EXOS}, "check", "exec"),
+        "chk_poe_port":          ("show inline-power info ports {port}", {"port": ACTION_PORT_EXOS}, "check", "exec"),
+        "step_pause":            ("", {}, "pause", "exec"),
+        "cfg_save":              ("save configuration", {}, "save", "exec"),
+    },
+    # Cisco classic IOS 12.x — the credential logs in at privilege 15 (prompt
+    # "#"); `enable` is never sent. UNVERIFIED against a device.
+    "ios": {
+        "cfg_enter":             ("configure terminal", {}, "config", "exec"),
+        "cfg_interface":         ("interface {port}", {"port": ACTION_PORT_IOS}, "config", "config"),
+        "cfg_poe_never":         ("power inline never", {}, "config", "config_if"),
+        "cfg_poe_auto":          ("power inline auto", {}, "config", "config_if"),
+        "cfg_shutdown":          ("shutdown", {}, "config", "config_if"),
+        "cfg_no_shutdown":       ("no shutdown", {}, "config", "config_if"),
+        "cfg_access_vlan":       ("switchport access vlan {vlan}", {"vlan": ACTION_VLAN_ID}, "config", "config_if"),
+        "cfg_description":       ("description {text}", {"text": ACTION_TEXT}, "config", "config_if"),
+        "cfg_description_clear": ("no description", {}, "config", "config_if"),
+        "cfg_trunk_vlan_add":    ("switchport trunk allowed vlan add {vlan}", {"vlan": ACTION_VLAN_ID},
+                                  "config", "config_if"),
+        "cfg_trunk_vlan_remove": ("switchport trunk allowed vlan remove {vlan}", {"vlan": ACTION_VLAN_ID},
+                                  "config", "config_if"),
+        "cfg_end":               ("end", {}, "config", "config_any"),
+        "chk_poe_port":          ("show power inline {port}", {"port": ACTION_PORT_IOS}, "check", "exec"),
+        "chk_port_status":       ("show interfaces {port} status", {"port": ACTION_PORT_IOS}, "check", "exec"),
+        "chk_switchport":        ("show interfaces {port} switchport", {"port": ACTION_PORT_IOS}, "check", "exec"),
+        "chk_description":       ("show interfaces {port} description", {"port": ACTION_PORT_IOS}, "check", "exec"),
+        "step_pause":            ("", {}, "pause", "exec"),
+        "cfg_save":              ("write memory", {}, "save", "exec"),
     },
 }
 
@@ -113,6 +205,21 @@ _PROMPT_PREFIX_RE = _PROMPT_RE
 # IOS prompt: "hostname>" (user EXEC) or "hostname#" (privileged); no command
 # counter, no space before the typed command ("Switch>show version").
 _IOS_PROMPT_RE = re.compile(r"^\s*[A-Za-z0-9][A-Za-z0-9_.\-]*[>#]\s*$")
+
+# Port actions: the prompt says which mode the session is in. EXOS has one
+# mode ("#" = an admin account, ">" = a user account — refused); IOS has
+# privileged EXEC "Sw#", user EXEC "Sw>" (refused) and the config modes.
+_EXOS_ADMIN_PROMPT_RE = re.compile(r"^\s*(?:\*\s*)?(?:\([^)]*\)\s*)?\*?\s*[\w.\-]+(\.\d+)?\s*#\s*$")
+_EXOS_USER_PROMPT_RE = re.compile(r"^\s*(?:\*\s*)?(?:\([^)]*\)\s*)?\*?\s*[\w.\-]+(\.\d+)?\s*>\s*$")
+_IOS_PRIV_PROMPT_RE = re.compile(r"^\s*[A-Za-z0-9][A-Za-z0-9_.\-]*#\s*$")
+_IOS_USER_PROMPT_RE = re.compile(r"^\s*[A-Za-z0-9][A-Za-z0-9_.\-]*>\s*$")
+_IOS_CONFIG_PROMPT_RE = re.compile(r"^\s*[A-Za-z0-9][A-Za-z0-9_.\-]*\(config\)#\s*$")
+_IOS_CONFIG_IF_PROMPT_RE = re.compile(r"^\s*[A-Za-z0-9][A-Za-z0-9_.\-]*\(config-if\)#\s*$")
+_YES_NO_QUESTION_RE = re.compile(r"\((?:y/N|y/n|Y/N|Y/n|y or n)\)\s*:?\s*$")
+# Anything that looks like the switch waiting for an answer — never answered
+# unless it is an allow-listed question of a save step.
+_ANY_QUESTION_RE = re.compile(r"(?:\?\s*|\[confirm\]\s*|\((?:y|yes)\s*(?:/|or)\s*(?:n|no)\)\s*:?\s*|"
+                              r"\[(?:y|yes)\s*/\s*(?:n|no)\]\s*:?\s*)$", re.IGNORECASE)
 
 # Per-family transport behaviour. Every code path reads these keys; adding a
 # family = a SWITCH_COMMANDS entry + a profile here, no code branches.
@@ -145,6 +252,16 @@ _IOS_PROMPT_RE = re.compile(r"^\s*[A-Za-z0-9][A-Za-z0-9_.\-]*[>#]\s*$")
 #   ssh_log_level          ssh LogLevel (stderr is only read on failure)
 #   rsa_key_fix            error text when the host's RSA key is too small ("" = none)
 #   negotiation_hint       error text when algorithm negotiation fails ("" = none)
+# Port actions (run_ssh_action only):
+#   action_prompts         {mode: regex} — "exec" must be the PRIVILEGED prompt;
+#                          "user" (an unprivileged login) is refused before
+#                          anything is sent (stage "privilege")
+#   action_error_re        a CLI error line in a line's output → stop
+#   action_answers         {name: (question regex, answer)} — the ONLY
+#                          questions ever answered, and only on a "save" step
+#   exit_answer            (question regex, answer) on the final exit, or None
+#                          (EXOS may ask whether to save on logout → "n")
+#   config_exit            line that leaves config mode after an error ("" = none)
 FAMILY_PROFILES = {
     "exos": {
         "label": "ExtremeXOS / Switch Engine",
@@ -172,6 +289,14 @@ FAMILY_PROFILES = {
         "ssh_log_level": "ERROR",
         "rsa_key_fix": "",
         "negotiation_hint": "",
+        "action_prompts": {"exec": _EXOS_ADMIN_PROMPT_RE, "user": _EXOS_USER_PROMPT_RE},
+        # "Error: …", "ERROR: …", "%% Invalid input detected at '^' marker." …
+        "action_error_re": re.compile(r"^[ \t]*(?:%|error\b)[^\n]*$", re.MULTILINE | re.IGNORECASE),
+        # `save configuration` asks "Do you want to save configuration to
+        # primary.cfg and overwrite it? (y/N)".
+        "action_answers": {"save": (_YES_NO_QUESTION_RE, "y")},
+        "exit_answer": (_YES_NO_QUESTION_RE, "n"),
+        "config_exit": "",
     },
     "ios": {
         "label": "Cisco IOS 12.x",
@@ -214,6 +339,14 @@ FAMILY_PROFILES = {
         "negotiation_hint": ("Cisco IOS 12.x only offers diffie-hellman-group1/14-sha1 key exchange, "
                              "CBC ciphers and hmac-sha1/md5 — this OpenSSH client must still "
                              "support them"),
+        "action_prompts": {"exec": _IOS_PRIV_PROMPT_RE, "user": _IOS_USER_PROMPT_RE,
+                           "config": _IOS_CONFIG_PROMPT_RE, "config_if": _IOS_CONFIG_IF_PROMPT_RE},
+        # Any line starting with "%" — except a syslog message
+        # ("%LINK-3-UPDOWN: …"), which reports, it does not refuse.
+        "action_error_re": re.compile(r"^[ \t]*%(?![A-Z0-9_]+-\d-[A-Z0-9_]+[ \t]*:)[^\n]*$", re.MULTILINE),
+        "action_answers": {},           # `write memory` asks nothing on 12.x
+        "exit_answer": None,
+        "config_exit": "end",
     },
 }
 
@@ -1043,6 +1176,403 @@ def run_ssh_commands(host, port, username, password, commands, host_key="", tofu
         return {"ok": True, "os_family": os_family, "host": host, "port": port, "mode": mode,
                 "results": results, "host_key": key,
                 "elapsed_ms": int((time.monotonic() - started) * 1000)}
+    finally:
+        password = None
+        env = None
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+# ── Port actions (WRITE path) ────────────────────────────────────────────
+#
+# Hard rules (docs/Switches-PortActions.md, each pinned by a test):
+#   * exactly ONE interactive session per call, and NO re-execution of any
+#     kind — no exec attempt, no interactive fallback, no timeout retry, no
+#     per-command re-send, no TOFU (a pinned host key is required);
+#   * paced: a line is written only once the prompt of the mode it needs is
+#     showing — never type-ahead, never an idle fallback;
+#   * stop at the first CLI error on a config / save line: nothing more is
+#     sent except leaving config mode (`config_exit`) and the exit command;
+#   * an unprivileged login ("user" prompt) is refused before anything is sent;
+#   * only the profile's allow-listed questions are answered, and only on a
+#     save step (plus the profile's exit answer, "n" on EXOS) — a credential
+#     prompt inside the session is refused;
+#   * a transport failure after a config line was written reports
+#     state "unknown" with exactly what was sent.
+
+def family_action_profile(os_family):
+    """The profile of a family that supports port actions, or SwitchCommandError."""
+    profile = family_profile(os_family)
+    if str(os_family) not in SWITCH_ACTION_COMMANDS or not profile.get("action_prompts"):
+        raise SwitchCommandError(f"no port actions for os_family {os_family!r}")
+    return profile
+
+
+def build_action_steps(os_family, steps):
+    """Validate an action's `steps` ([{command_id, args}]) against
+    SWITCH_ACTION_COMMANDS — before any secret is redeemed or any
+    connection opened. Every argument is matched with `re.fullmatch` on the
+    value as given (never stripped). A save step must be the only step.
+    Returns [{"command_id", "args", "command", "kind", "mode"}] or raises
+    SwitchCommandError."""
+    family_action_profile(os_family)
+    table = SWITCH_ACTION_COMMANDS[str(os_family)]
+    if not isinstance(steps, (list, tuple)) or not steps:
+        raise SwitchCommandError("steps must be a non-empty list of {command_id, args}")
+    if len(steps) > MAX_ACTION_STEPS:
+        raise SwitchCommandError(f"too many steps ({len(steps)} > {MAX_ACTION_STEPS})")
+    out = []
+    for item in steps:
+        if not isinstance(item, dict):
+            raise SwitchCommandError("each step must be an object {command_id, args}")
+        cid = str(item.get("command_id") or "")
+        entry = table.get(cid)
+        if entry is None:
+            raise SwitchCommandError(f"unknown action command_id {cid!r} for {os_family}")
+        template, spec, kind, mode = entry
+        args = item.get("args") or {}
+        if not isinstance(args, dict):
+            raise SwitchCommandError(f"args of {cid} must be an object")
+        extra = sorted(set(args) - set(spec))
+        if extra:
+            raise SwitchCommandError(f"unexpected argument(s) for {cid}: {', '.join(extra)}")
+        clean = {}
+        for name, regex in spec.items():
+            value = args.get(name)
+            if value is None or isinstance(value, (dict, list, bool)):
+                raise SwitchCommandError(f"{cid} needs argument {name!r}")
+            value = str(value)
+            if not re.fullmatch(regex, value):
+                raise SwitchCommandError(f"invalid {name} {value!r} for {cid}")
+            clean[name] = value
+        out.append({"command_id": cid, "args": clean, "command": template.format(**clean),
+                    "kind": kind, "mode": mode})
+    kinds = [s["kind"] for s in out]
+    if "save" in kinds and len(out) != 1:
+        raise SwitchCommandError("a save step must be the only step of its session")
+    if kinds.count("pause") > MAX_ACTION_PAUSES:
+        raise SwitchCommandError(f"too many pauses (> {MAX_ACTION_PAUSES})")
+    if not any(k in ("config", "save") for k in kinds):
+        raise SwitchCommandError("an action session must contain a config or save step")
+    return out
+
+
+def _mode_ok(required, current):
+    if required == "config_any":
+        return current in ("config", "config_if")
+    return required == current
+
+
+def _run_action_session(argv, env, timeout_s, built, profile, pause_s=None):
+    """ONE pty session, paced line by line. Returns a dict with `state`
+    (completed | cli_error | failed | unknown), `stage`, `error`,
+    `sent_config`, `lines` (aligned with `built`), `prologue`, `exit_code`,
+    `stderr`."""
+    pause_s = ACTION_PAUSE_S if pause_s is None else pause_s
+    proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, env=env, start_new_session=True)
+    buf = bytearray()
+    err_chunks = []
+    cond = threading.Condition()
+    st = {"last": time.monotonic(), "eof": False}
+
+    def pump(stream, is_out):
+        while True:
+            try:
+                data = os.read(stream.fileno(), 4096)
+            except OSError:
+                data = b""
+            with cond:
+                if not data:
+                    if is_out:
+                        st["eof"] = True
+                    cond.notify_all()
+                    return
+                if is_out:
+                    buf.extend(data)
+                    st["last"] = time.monotonic()
+                else:
+                    err_chunks.append(data)
+                cond.notify_all()
+
+    readers = [threading.Thread(target=pump, args=(proc.stdout, True), daemon=True),
+               threading.Thread(target=pump, args=(proc.stderr, False), daemon=True)]
+    for t in readers:
+        t.start()
+
+    deadline = time.monotonic() + max(1.0, float(timeout_s))
+    prompts = profile["action_prompts"]
+    order = [m for m in ("config_if", "config", "exec", "user") if m in prompts]
+    login_re = profile.get("inband_login_re")
+    answers = profile.get("action_answers") or {}
+    error_re = profile["action_error_re"]
+    quiet_s = ACTION_QUIET_S
+    lines = [{"command_id": b["command_id"], "command": b["command"], "kind": b["kind"],
+              "sent": False, "output": "", "error": ""} for b in built]
+    res = {"state": "", "stage": "", "error": "", "sent_config": False, "lines": lines,
+           "prologue": []}
+
+    def text_since(offset):
+        with cond:
+            raw = bytes(buf[offset:])
+        return _clean(_decode(raw), profile)
+
+    def classify(text):
+        tail = re.split(r"\n", text)[-1] if text else ""
+        for mode in order:
+            if prompts[mode].match(tail):
+                return ("prompt", mode)
+        if login_re is not None and login_re.match(tail):
+            return ("login", None)
+        for name, (rx, _answer) in answers.items():
+            if rx.search(tail):
+                return ("answer", name)
+        exit_answer = profile.get("exit_answer")
+        if (exit_answer and exit_answer[0].search(tail)) or _ANY_QUESTION_RE.search(tail):
+            return ("question", None)
+        return None
+
+    def wait_for(offset, until=None):
+        """("prompt", mode) | ("login", None) | ("answer", name) |
+        ("question", None) | ("eof", None) | ("timeout", None) — the first
+        thing showing at the tail after `offset`, once output went quiet."""
+        until = deadline if until is None else min(until, deadline)
+        with cond:
+            while True:
+                now = time.monotonic()
+                if now >= until:
+                    return ("timeout", None)
+                if len(buf) > offset:
+                    c = classify(_clean(_decode(bytes(buf[max(offset, len(buf) - 2048):])), profile))
+                    if c is not None:
+                        quiet = now - st["last"]
+                        if quiet >= quiet_s:
+                            return c
+                        cond.wait(min(quiet_s - quiet, max(0.01, until - now)))
+                        continue
+                if st["eof"] or proc.poll() is not None:
+                    return ("eof", None)
+                cond.wait(min(0.1, max(0.01, until - now)))
+
+    def send(text):
+        with cond:
+            offset = len(buf)
+        proc.stdin.write((text + "\n").encode("utf-8", "replace"))
+        proc.stdin.flush()
+        return offset
+
+    def body(offset):
+        """A line's output: what came after the write, minus the echoed
+        command (first line) and the prompt / question that ended it."""
+        parts = text_since(offset).split("\n")
+        parts = parts[1:-1] if len(parts) >= 2 else []
+        return "\n".join(parts).strip("\n")
+
+    def stop(state, stage, error):
+        res["state"], res["stage"], res["error"] = state, stage, error
+
+    def nothing_or_unknown():
+        return "unknown" if res["sent_config"] else "failed"
+
+    current = None
+    try:
+        first = wait_for(0)
+        if first[0] == "prompt" and first[1] == "user":
+            stop("failed", "privilege", "the credential logged in WITHOUT the privileges port actions "
+                 "need (unprivileged prompt) — nothing was sent. Use a privileged credential "
+                 "(IOS: privilege 15, prompt '#'; EXOS: an admin account)")
+        elif first[0] == "login":
+            stop("failed", "auth", "the switch asked for a Username:/Password: inside the session — "
+                 "refused; nothing was sent")
+        elif first[0] != "prompt" or first[1] != "exec":
+            stop("failed", "connect", f"no privileged prompt after login ({first[0]}) — nothing was sent")
+        else:
+            current = "exec"
+        if not res["state"]:
+            for line in profile["prologue"]:
+                off = send(line)
+                r = wait_for(off)
+                res["prologue"].append({"command": line, "output": body(off) if r[0] == "prompt" else ""})
+                if r[0] != "prompt" or r[1] != "exec":
+                    stop("failed", "session", f"no prompt after {line!r} ({r[0]}) — nothing was changed")
+                    break
+        if not res["state"]:
+            for i, b in enumerate(built):
+                rec = lines[i]
+                if b["kind"] == "pause":
+                    end = time.monotonic() + pause_s
+                    if end >= deadline - 5:
+                        stop(nothing_or_unknown(), "session", "no time left for the pause")
+                        break
+                    while time.monotonic() < end:
+                        time.sleep(min(0.25, max(0.01, end - time.monotonic())))
+                    rec["sent"] = True
+                    rec["output"] = f"(waited {pause_s}s)"
+                    continue
+                if not _mode_ok(b["mode"], current):
+                    stop(nothing_or_unknown(), "session",
+                         f"the switch is in mode {current!r} before {b['command']!r} "
+                         f"(needs {b['mode']!r}) — stopped")
+                    break
+                off = send(b["command"])
+                rec["sent"] = True
+                if b["kind"] in ("config", "save"):
+                    res["sent_config"] = True
+                r = wait_for(off)
+                answered = False
+                while r[0] == "answer" and b["kind"] == "save" and not answered:
+                    answer = answers[r[1]][1]
+                    rec.setdefault("answers", []).append(answer)
+                    with cond:
+                        mark = len(buf)
+                    proc.stdin.write((answer + "\n").encode())
+                    proc.stdin.flush()
+                    answered = True
+                    r = wait_for(mark)
+                if r[0] in ("answer", "question"):
+                    rec["output"] = text_since(off)[-2000:]
+                    stop("unknown", "session", f"the switch asked an unexpected question after "
+                         f"{b['command']!r} — not answered, session closed")
+                    break
+                if r[0] == "login":
+                    stop(nothing_or_unknown(), "auth", "the switch asked for credentials inside the "
+                         "session — refused")
+                    break
+                if r[0] != "prompt":
+                    rec["output"] = text_since(off)[-2000:]
+                    stop(nothing_or_unknown(), "session",
+                         f"connection lost / no prompt after {b['command']!r} ({r[0]})")
+                    break
+                rec["output"] = _trim(body(off))
+                current = r[1]
+                m = error_re.search(rec["output"])
+                if m:
+                    rec["error"] = m.group(0).strip()
+                    if b["kind"] in ("config", "save"):
+                        stop("cli_error", "command", f"the switch refused {b['command']!r}: {rec['error']}")
+                        break
+                if current == "user":
+                    stop(nothing_or_unknown(), "privilege", "the session lost its privileges")
+                    break
+        if not res["state"]:
+            res["state"] = "completed"
+        # Leave cleanly: config mode first (after an error), then exit. Only
+        # when the session is still at a prompt — never type into a question.
+        if current is not None and res["state"] in ("completed", "cli_error") \
+                and proc.poll() is None:
+            if current in ("config", "config_if") and profile.get("config_exit"):
+                off = send(profile["config_exit"])
+                r = wait_for(off, time.monotonic() + 10)
+                res["config_exit"] = r[0] == "prompt"
+            off = send(profile["exit_command"])
+            r = wait_for(off, time.monotonic() + 5)
+            exit_answer = profile.get("exit_answer")
+            if r[0] in ("question", "answer") and exit_answer and exit_answer[0].search(
+                    text_since(off).split("\n")[-1]):
+                proc.stdin.write((exit_answer[1] + "\n").encode())
+                proc.stdin.flush()
+                res["exit_answer"] = exit_answer[1]
+    except (BrokenPipeError, OSError) as exc:
+        if not res["state"]:
+            stop(nothing_or_unknown(), "session", f"connection lost: {exc.__class__.__name__}")
+    finally:
+        try:
+            proc.stdin.close()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=max(0.5, min(5.0, deadline - time.monotonic())))
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+        if proc.poll() is None:
+            proc.kill()
+        for t in readers:
+            t.join(timeout=5)
+        for stream in (proc.stdout, proc.stderr):
+            try:
+                stream.close()
+            except OSError:
+                pass
+    res["exit_code"] = proc.returncode
+    res["stderr"] = _decode(b"".join(err_chunks))
+    return res
+
+
+def run_ssh_action(host, port, username, password, steps, host_key="",
+                   timeout=DEFAULT_ACTION_TIMEOUT_S, os_family="exos", pause_s=None):
+    """Run ONE port action — allow-listed `steps` ([{command_id, args}] of
+    SWITCH_ACTION_COMMANDS) in ONE interactive session — and return
+
+        {"ok": state == "completed", "state": "completed" | "cli_error" |
+         "failed" | "unknown", "stage", "error", "os_family", "host", "port",
+         "sent_config": bool,
+         "lines": [{command_id, command, kind, sent, output, error}],
+         "host_key", "elapsed_ms"}
+
+    state "failed" = nothing that changes the switch was sent; "cli_error"
+    = the switch refused the line marked `error` (earlier lines were
+    applied, later ones not sent); "unknown" = the connection broke after a
+    config line was sent — the outcome must be checked on the switch.
+    Never retried, never re-sent, never TOFU."""
+    started = time.monotonic()
+
+    def refused(stage, error):
+        return {"ok": False, "state": "failed", "stage": stage, "error": error,
+                "os_family": os_family, "host": str(host or ""), "port": port, "sent_config": False,
+                "lines": [], "host_key": "", "elapsed_ms": int((time.monotonic() - started) * 1000)}
+
+    try:
+        host = _check_host(host)
+        port = _check_port(port)
+        username = _check_username(username)
+        built = build_action_steps(os_family, steps)
+        profile = family_action_profile(os_family)
+    except SwitchCommandError as exc:
+        return refused("command", str(exc))
+    try:
+        timeout = max(5.0, float(timeout or DEFAULT_ACTION_TIMEOUT_S))
+    except (TypeError, ValueError):
+        timeout = float(DEFAULT_ACTION_TIMEOUT_S)
+    if not isinstance(password, str):
+        return refused("auth", "password missing")
+    key = normalise_host_key(host_key)
+    if not key:
+        return refused("connect", "port actions need a pinned host key — they never trust on "
+                                  "first use")
+    binary = shutil.which(SSH_BIN)
+    if not binary:
+        return refused("connect", "ssh client not found on this machine")
+    extra_opts, error = family_ssh_options(binary, profile)
+    if error:
+        return refused("connect", error)
+
+    tmpdir = tempfile.mkdtemp(prefix="fea-switch-")
+    try:
+        os.chmod(tmpdir, 0o700)
+        helper = _write_askpass_helper(tmpdir)
+        known_hosts = os.path.join(tmpdir, "known_hosts")
+        _write_private(known_hosts, _known_hosts_line(host, port, key))
+        marker = os.path.join(tmpdir, "invoked")
+        env = _child_env(helper, marker, password)
+        argv = _ssh_argv(binary, host, port, username, known_hosts, min(timeout, 60),
+                         remote_command=None, force_tty=True, extra_opts=extra_opts,
+                         log_level=profile["ssh_log_level"])
+        session = _run_action_session(argv, env, timeout, built, profile, pause_s=pause_s)
+        state, stage, error = session["state"], session["stage"], session["error"]
+        if state == "failed" and not session["sent_config"] and session.get("exit_code") == 255 \
+                and stage == "connect":
+            stage, error = _classify_ssh_failure(session.get("stderr"), marker, profile)
+            error += " — nothing was sent"
+        out = {"ok": state == "completed", "state": state, "stage": stage, "error": error,
+               "os_family": os_family, "host": host, "port": port,
+               "sent_config": bool(session["sent_config"]), "lines": session["lines"],
+               "host_key": key, "elapsed_ms": int((time.monotonic() - started) * 1000)}
+        if session.get("exit_answer"):
+            out["exit_answer"] = session["exit_answer"]
+        return out
     finally:
         password = None
         env = None

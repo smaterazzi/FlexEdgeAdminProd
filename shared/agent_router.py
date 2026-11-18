@@ -253,7 +253,7 @@ def pick_executor(domain, targets, capability: str = "ping", *,
         pool = get_pool()
     live = {row.get("name"): row for row in (pool.list_agents() or [])}
 
-    eligible, covering_offline = [], []
+    eligible, covering_offline, covering_outdated = [], [], []
     for a in agents:
         nets = list(getattr(a, "reachable_networks", None) or [])
         if not _covers_all(nets, norm):
@@ -267,6 +267,7 @@ def pick_executor(domain, targets, capability: str = "ping", *,
             continue
         if capability and not _has_capability(p, capability):
             covering_offline.append(f"{a.name} (no '{capability}' capability)")
+            covering_outdated.append(a.name)
             continue
         eligible.append((int(p.get("queue") or 0), a.name))
     if eligible:
@@ -296,5 +297,9 @@ def pick_executor(domain, targets, capability: str = "ping", *,
         reason += (f" (agent {_summ(covering_offline, 3)} covers them but is offline)"
                    if len(covering_offline) == 1 else
                    f" (agents {_summ(covering_offline, 3)} cover them but are offline)")
+    if covering_outdated:
+        reason += (f" — agent {_summ(covering_outdated, 3)} is online but does not advertise "
+                   f"'{capability}': update it (it self-updates from the Portal between tasks; "
+                   f"restart it to update now)")
     _audit("route.refused", capability, reason, "error")
     return RouteDecision("refused", None, reason, norm, uncovered)

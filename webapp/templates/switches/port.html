@@ -1,0 +1,331 @@
+{% extends "base.html" %}
+{% block title %}{{ asset.name or asset.ip }}{% if port %} — {{ port }}{% endif %}{% endblock %}
+
+{% block content %}
+<div class="filter-bar px-4 py-3">
+    <nav aria-label="breadcrumb">
+        <ol class="breadcrumb mb-0">
+            <li class="breadcrumb-item"><a href="{{ url_for('changes.index') }}">Change Queue</a></li>
+            <li class="breadcrumb-item">{{ asset.name or asset.ip }} <code class="small">{{ asset.ip }}</code></li>
+            <li class="breadcrumb-item active">{% if port %}Port {{ port }}{% else %}Ports{% endif %}</li>
+        </ol>
+    </nav>
+</div>
+
+<div class="p-4" style="max-width: 1100px;">
+    {% with messages = get_flashed_messages(with_categories=true) %}
+    {% for category, msg in messages %}
+    <div class="alert alert-{{ category }} alert-dismissible fade show" role="alert">
+        {{ msg }}
+        <button type="button" class="btn-close" data-bs-dismiss="alert"></button>
+    </div>
+    {% endfor %}
+    {% endwith %}
+
+    <form method="GET" action="{{ url_for('switches.port_pick', asset_id=asset.id) }}" class="d-flex gap-2 mb-3"
+          style="max-width: 420px;">
+        <input type="text" class="form-control form-control-sm bg-dark text-light border-secondary font-monospace"
+               name="port" value="{{ port }}" placeholder="{{ 'Gi0/5' if asset.os_family == 'ios' else '5 or 1:5' }}"
+               maxlength="40" required>
+        <button class="btn btn-sm btn-outline-light text-nowrap" type="submit"><i class="bi bi-search"></i> Open port</button>
+    </form>
+
+    {% if view %}
+    {% set st = view.state %}
+    {% set elig = view.eligibility %}
+    {% set pd = st.port_detail if st else {} %}
+    {% set poe = st.poe if st else {} %}
+
+    <div class="card bg-dark border-secondary mb-3" id="port-card">
+        <div class="card-header d-flex justify-content-between align-items-center">
+            <div>
+                <i class="bi bi-ethernet"></i> <strong>{{ asset.name or asset.ip }}</strong>
+                <code>{{ asset.ip }}</code> · port <code class="fs-6" id="port-name">{{ port }}</code>
+                <span class="badge bg-secondary">{{ asset.os_family }}</span>
+            </div>
+            {% if elig %}
+            <span class="badge {{ {'edge': 'bg-success', 'firewall': 'bg-warning text-dark'}.get(elig.role, 'bg-danger') }}"
+                  id="port-role" title="{{ elig.reason }}">{{ elig.role }}</span>
+            {% endif %}
+        </div>
+        <div class="card-body small">
+            {% if view.error %}
+            <div class="alert alert-danger mb-2" id="port-error">Could not read the port: {{ view.error }}</div>
+            {% endif %}
+            {% if st %}
+            <div class="row g-3">
+                <div class="col-md-3">
+                    <div class="text-muted">Admin / link</div>
+                    <div>{{ 'enabled' if pd.admin_enabled else ('disabled' if pd.admin_enabled == false else '—') }}
+                        · {{ pd.link_state or '—' }}{% if pd.speed %}, {{ pd.speed }}{% endif %}</div>
+                </div>
+                <div class="col-md-3">
+                    <div class="text-muted">Mode / VLANs</div>
+                    <div>{{ pd.mode or '—' }}</div>
+                    <div>{% for v in pd.vlan_memberships or [] %}<span class="badge {{ 'bg-info text-dark' if v.tagged else 'bg-light text-dark' }} me-1">{{ v.vlan_id }}{% if v.name %} {{ v.name }}{% endif %}{% if v.tagged %} tagged{% endif %}</span>{% endfor %}</div>
+                </div>
+                <div class="col-md-3">
+                    <div class="text-muted">PoE</div>
+                    <div>{{ poe.state or '—' }}{% if poe.power_w is not none %} · {{ poe.power_w }} W{% endif %}{% if poe.admin_mode %} · {{ poe.admin_mode }}{% endif %}</div>
+                </div>
+                <div class="col-md-3">
+                    <div class="text-muted">Description</div>
+                    <div>{{ pd.description_string or pd.description or '—' }}</div>
+                </div>
+            </div>
+            <div class="mt-2">
+                <span class="text-muted">Neighbours:</span>
+                {% for n in st.neighbors %}
+                <span class="me-2">{{ (n.protocol or '')|upper }} {{ n.system_name or n.chassis_id or '?' }}{% if n.port_id %} ({{ n.port_id }}){% endif %}{% if n.is_switch %} <span class="badge bg-danger">switch</span>{% endif %}</span>
+                {% else %}<span class="text-muted">none</span>{% endfor %}
+            </div>
+            {% if elig %}<div class="text-muted mt-1">{{ elig.reason }}</div>{% endif %}
+            {% endif %}
+        </div>
+    </div>
+
+    <div class="card bg-dark border-secondary mb-3" id="action-panel">
+        <div class="card-header d-flex justify-content-between align-items-center">
+            <span><i class="bi bi-tools"></i> Port actions</span>
+            {% if will_run_now %}
+            <span class="badge bg-danger" id="runs-now">runs NOW — you push it yourself</span>
+            {% else %}
+            <span class="badge bg-warning text-dark" id="will-queue">will be QUEUED for a Domain Admin's review</span>
+            {% endif %}
+        </div>
+        <div class="card-body small">
+            {% if view.refusal %}
+            <div class="alert alert-warning mb-2" id="action-refusal">Port actions are not possible on this switch: {{ view.refusal }}</div>
+            {% endif %}
+            {% set blocked = view.refusal or not st or view.error %}
+            {% macro why(action) -%}
+                {%- if view.support.get(action) -%}{{ view.support.get(action) }}
+                {%- elif blocked -%}{{ view.refusal or view.error or 'the port could not be read' }}
+                {%- elif elig and elig.allowed.get(action) -%}{{ elig.allowed.get(action) }}
+                {%- endif -%}
+            {%- endmacro %}
+            {% set act_url = url_for('switches.port_action', asset_id=asset.id, port=port) %}
+
+            <table class="table table-sm table-dark align-middle mb-0">
+                <tbody>
+                {# PoE power-cycle #}
+                {% set reason = why('poe_cycle') %}
+                <tr data-action-row="poe_cycle">
+                    <th style="width: 220px;">{{ labels.poe_cycle }}</th>
+                    <td>
+                        <form method="POST" action="{{ act_url }}" class="d-flex gap-2 align-items-center act-form"
+                              data-summary="Power-cycle PoE on port {{ port }}"
+                              data-before="PoE {{ poe.state or '?' }}" data-after="PoE off, wait 5 s, PoE back on (prior mode)"
+                              data-danger="The device on this port loses power for several seconds.">
+                            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                            <input type="hidden" name="action" value="poe_cycle">
+                            <input type="hidden" name="save" value="0">
+                            <button type="button" class="btn btn-sm btn-outline-danger act-open" {% if reason %}disabled{% endif %}>
+                                <i class="bi bi-lightning-charge"></i> Power-cycle</button>
+                            {% if reason %}<span class="text-muted act-reason">{{ reason }}</span>{% endif %}
+                        </form>
+                    </td>
+                </tr>
+                {# shutdown / no shutdown #}
+                {% set reason = why('port_set_admin') %}
+                <tr data-action-row="port_set_admin">
+                    <th>{{ labels.port_set_admin }}</th>
+                    <td>
+                        <form method="POST" action="{{ act_url }}" class="d-flex gap-2 align-items-center act-form"
+                              data-summary="{{ 'Enable (no shutdown)' if pd.admin_enabled == false else 'Shut down' }} port {{ port }}"
+                              data-before="{{ 'enabled' if pd.admin_enabled else 'disabled' }}"
+                              data-after="{{ 'enabled' if pd.admin_enabled == false else 'disabled' }}"
+                              data-danger="{{ '' if pd.admin_enabled == false else 'The device on this port loses its link.' }}">
+                            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                            <input type="hidden" name="action" value="port_set_admin">
+                            <input type="hidden" name="enabled" value="{{ '1' if pd.admin_enabled == false else '0' }}">
+                            <input type="hidden" name="save" value="0">
+                            <button type="button" class="btn btn-sm {{ 'btn-outline-success' if pd.admin_enabled == false else 'btn-outline-danger' }} act-open"
+                                    {% if reason %}disabled{% endif %}>
+                                {% if pd.admin_enabled == false %}<i class="bi bi-play"></i> No shutdown{% else %}<i class="bi bi-stop"></i> Shutdown{% endif %}</button>
+                            {% if reason %}<span class="text-muted act-reason">{{ reason }}</span>{% endif %}
+                        </form>
+                    </td>
+                </tr>
+                {# access VLAN #}
+                {% set reason = why('access_vlan_set') %}
+                <tr data-action-row="access_vlan_set">
+                    <th>{{ labels.access_vlan_set }}</th>
+                    <td>
+                        <form method="POST" action="{{ act_url }}" class="d-flex gap-2 align-items-center act-form"
+                              data-summary="Set port {{ port }}'s access VLAN"
+                              data-before="{% for v in pd.vlan_memberships or [] if not v.tagged %}VLAN {{ v.vlan_id }}{% else %}no untagged VLAN{% endfor %}"
+                              data-after-input="vlan_id" data-after-prefix="VLAN "
+                              data-danger="The device on this port moves to another network.">
+                            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                            <input type="hidden" name="action" value="access_vlan_set">
+                            <input type="hidden" name="save" value="0">
+                            <input type="number" name="vlan_id" min="1" max="4094" required placeholder="VLAN id"
+                                   class="form-control form-control-sm bg-dark text-light border-secondary" style="width: 120px;"
+                                   {% if reason %}disabled{% endif %}>
+                            <button type="button" class="btn btn-sm btn-outline-warning act-open" {% if reason %}disabled{% endif %}>Set</button>
+                            {% if reason %}<span class="text-muted act-reason">{{ reason }}</span>{% endif %}
+                        </form>
+                    </td>
+                </tr>
+                {# description #}
+                {% set reason = why('port_description_set') %}
+                <tr data-action-row="port_description_set">
+                    <th>{{ labels.port_description_set }}</th>
+                    <td>
+                        <form method="POST" action="{{ act_url }}" class="d-flex gap-2 align-items-center act-form"
+                              data-summary="Set port {{ port }}'s description"
+                              data-before="{{ pd.description_string or pd.description or '(none)' }}"
+                              data-after-input="text" data-after-prefix="" data-danger="">
+                            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                            <input type="hidden" name="action" value="port_description_set">
+                            <input type="hidden" name="save" value="0">
+                            <input type="text" name="text" maxlength="64" placeholder="empty = clear"
+                                   pattern="[A-Za-z0-9_.:/@#+\-]([A-Za-z0-9 _.:/@#+\-]{0,62}[A-Za-z0-9_.:/@#+\-])?"
+                                   title="1-64 characters: letters, digits, spaces (not at either end) and _ . : / @ # + -"
+                                   class="form-control form-control-sm bg-dark text-light border-secondary" style="width: 280px;"
+                                   {% if reason %}disabled{% endif %}>
+                            <button type="button" class="btn btn-sm btn-outline-light act-open" {% if reason %}disabled{% endif %}>Set</button>
+                            {% if reason %}<span class="text-muted act-reason">{{ reason }}</span>{% endif %}
+                        </form>
+                    </td>
+                </tr>
+                {# trunk VLAN #}
+                {% set reason = why('trunk_vlan') %}
+                <tr data-action-row="trunk_vlan">
+                    <th>{{ labels.trunk_vlan }}</th>
+                    <td>
+                        <form method="POST" action="{{ act_url }}" class="d-flex gap-2 align-items-center act-form"
+                              data-summary="Change ONE VLAN of trunk port {{ port }}'s allowed list"
+                              data-before="tagged: {% for v in pd.vlan_memberships or [] if v.tagged %}{{ v.vlan_id }} {% else %}none{% endfor %}"
+                              data-after-input="vlan_id" data-after-op="op"
+                              data-danger="Removing a VLAN stops that VLAN's traffic on this port.">
+                            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                            <input type="hidden" name="action" value="trunk_vlan">
+                            <input type="hidden" name="save" value="0">
+                            <select name="op" class="form-select form-select-sm bg-dark text-light border-secondary" style="width: 110px;"
+                                    {% if reason %}disabled{% endif %}>
+                                <option value="add">add</option>
+                                <option value="remove">remove</option>
+                            </select>
+                            <input type="number" name="vlan_id" min="1" max="4094" required placeholder="VLAN id"
+                                   class="form-control form-control-sm bg-dark text-light border-secondary" style="width: 120px;"
+                                   {% if reason %}disabled{% endif %}>
+                            <button type="button" class="btn btn-sm btn-outline-warning act-open" {% if reason %}disabled{% endif %}>Apply</button>
+                            {% if reason %}<span class="text-muted act-reason">{{ reason }}</span>{% endif %}
+                        </form>
+                    </td>
+                </tr>
+                </tbody>
+            </table>
+            <div class="text-muted mt-2">Every request is re-checked on a fresh read of the port when it is pushed;
+                a change that is already in place is reported as "nothing to do" and nothing is sent.</div>
+        </div>
+    </div>
+
+    {% if recent %}
+    <div class="card bg-dark border-secondary mb-3">
+        <div class="card-header text-muted small">Recent actions on this port</div>
+        <div class="table-responsive">
+            <table class="table table-sm table-dark table-hover align-middle mb-0 managed-table" data-export-name="port-actions">
+                <thead><tr><th>Change</th><th>When (UTC)</th><th>Action</th><th>Save</th><th>State</th><th>Result</th><th data-no-sort data-no-export></th></tr></thead>
+                <tbody>
+                {% for r in recent %}
+                <tr>
+                    <td><a href="{{ url_for('changes.index', state='all', source='switch_port_action:' ~ r.change.id) }}">#{{ r.change.id }}</a></td>
+                    <td class="small" data-sort-value="{{ r.change.created_at.isoformat() }}">{{ r.change.created_at.strftime('%Y-%m-%d %H:%M') }}</td>
+                    <td>{{ r.payload.summary }}</td>
+                    <td>{{ 'yes' if r.payload.save else 'no' }}</td>
+                    <td><span class="badge bg-secondary">{{ r.change.state }}</span></td>
+                    <td class="small">{{ (r.payload.last_result or {}).detail or r.change.push_error_text or '' }}</td>
+                    <td>
+                        {% if r.may_retry %}
+                        <form method="POST" action="{{ url_for('switches.port_action_retry', change_id=r.change.id) }}"
+                              onsubmit="return confirm('Retry change #{{ r.change.id }}? The port is read again first.');">
+                            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                            <button class="btn btn-sm btn-outline-warning py-0">Retry</button>
+                        </form>
+                        {% endif %}
+                    </td>
+                </tr>
+                {% endfor %}
+                </tbody>
+            </table>
+        </div>
+    </div>
+    {% endif %}
+    {% endif %}
+</div>
+
+{# One confirm dialog for every action: switch, port, before → after, the save tick box (OFF), and the danger. #}
+<div class="modal fade" id="action-confirm" tabindex="-1" aria-hidden="true">
+    <div class="modal-dialog">
+        <div class="modal-content bg-dark text-light border-secondary">
+            <div class="modal-header">
+                <h5 class="modal-title"><i class="bi bi-exclamation-triangle"></i> Confirm port action</h5>
+                <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal"></button>
+            </div>
+            <div class="modal-body small">
+                <div><strong>Switch:</strong> {{ asset.name or asset.ip }} <code>{{ asset.ip }}</code></div>
+                <div><strong>Port:</strong> <code>{{ port }}</code></div>
+                <div class="mt-2"><strong id="confirm-summary"></strong></div>
+                <div><span class="text-muted">Before:</span> <span id="confirm-before"></span></div>
+                <div><span class="text-muted">After:</span> <span id="confirm-after"></span></div>
+                <div class="alert alert-danger mt-2 mb-2 d-none" id="confirm-danger"></div>
+                <div class="form-check mt-2">
+                    <input class="form-check-input" type="checkbox" id="confirm-save">
+                    <label class="form-check-label" for="confirm-save">Save to the startup configuration</label>
+                    <div class="form-text">Off by default. Saving writes the WHOLE running configuration — including
+                        unsaved changes other people made on this switch.</div>
+                </div>
+                <div class="mt-2 {{ 'text-danger' if will_run_now else 'text-warning' }}">
+                    {% if will_run_now %}This runs on the switch NOW.{% else %}This is queued for a Domain Admin's review.{% endif %}
+                </div>
+            </div>
+            <div class="modal-footer">
+                <button type="button" class="btn btn-sm btn-secondary" data-bs-dismiss="modal">Cancel</button>
+                <button type="button" class="btn btn-sm btn-danger" id="confirm-go">Confirm</button>
+            </div>
+        </div>
+    </div>
+</div>
+<script>
+(function () {
+    var modalEl = document.getElementById("action-confirm");
+    if (!modalEl || !window.bootstrap) { return; }
+    var modal = new bootstrap.Modal(modalEl), current = null;
+    function txt(id, value) { document.getElementById(id).textContent = value; }
+    document.querySelectorAll(".act-form .act-open").forEach(function (btn) {
+        btn.addEventListener("click", function () {
+            var f = btn.closest("form");
+            if (!f.reportValidity()) { return; }
+            current = f;
+            var after = f.dataset.after || "";
+            if (f.dataset.afterInput) {
+                var v = f.elements[f.dataset.afterInput].value;
+                if (f.dataset.afterOp) {
+                    after = f.elements[f.dataset.afterOp].value + " VLAN " + v;
+                } else {
+                    after = (f.dataset.afterPrefix || "") + (v === "" ? "(cleared)" : v);
+                }
+            }
+            txt("confirm-summary", f.dataset.summary || "");
+            txt("confirm-before", f.dataset.before || "");
+            txt("confirm-after", after);
+            var danger = f.dataset.danger || "";
+            if (f.dataset.afterOp && f.elements[f.dataset.afterOp].value === "add") { danger = ""; }
+            var box = document.getElementById("confirm-danger");
+            box.textContent = danger;
+            box.classList.toggle("d-none", !danger);
+            document.getElementById("confirm-save").checked = false;
+            modal.show();
+        });
+    });
+    document.getElementById("confirm-go").addEventListener("click", function () {
+        if (!current) { return; }
+        current.elements["save"].value = document.getElementById("confirm-save").checked ? "1" : "0";
+        current.submit();
+    });
+})();
+</script>
+{% endblock %}

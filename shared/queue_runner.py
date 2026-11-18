@@ -118,9 +118,13 @@ class BatchResult:
 # ── Handler registry ──────────────────────────────────────────────────────
 
 _HANDLERS: dict[str, Callable] = {}
+# Operations whose handler talks to something other than SMC (switch port
+# actions): push_one neither resolves an SMC config nor opens an SMC session
+# for them, so an unreachable SMC never blocks them; they get cfg=None.
+_NO_SMC_SESSION: set = set()
 
 
-def register_handler(operation: str):
+def register_handler(operation: str, *, smc_session: bool = True):
     """Decorator to attach a handler to an operation type.
 
     Audit L6 (2026-06-11): a DIFFERENT function re-registering an
@@ -147,6 +151,10 @@ def register_handler(operation: str):
                     f"name or remove the stale registration."
                 )
         _HANDLERS[operation] = fn
+        if smc_session:
+            _NO_SMC_SESSION.discard(operation)
+        else:
+            _NO_SMC_SESSION.add(operation)
         return fn
     return decorator
 
@@ -570,18 +578,24 @@ def push_one(change_id: int) -> PushResult:
     # case to operators (C7 UI).
     _audit("push.start", change, commit=False)
 
-    try:
-        cfg = _smc_cfg_for_change(change)
-    except Exception as exc:
-        _mark_push_failed(change, f"SMC config resolution failed: {exc}")
-        return PushResult(failed=True, change_id=change_id,
-                          state="push_failed", error=str(exc))
+    no_smc = change.operation in _NO_SMC_SESSION
+    cfg = None
+    if not no_smc:
+        try:
+            cfg = _smc_cfg_for_change(change)
+        except Exception as exc:
+            _mark_push_failed(change, f"SMC config resolution failed: {exc}")
+            return PushResult(failed=True, change_id=change_id,
+                              state="push_failed", error=str(exc))
 
-    # Run the handler inside an SMC session.
+    # Run the handler inside an SMC session (unless it needs none).
     try:
-        from webapp.smc_tls_client import smc_session
-        with smc_session(cfg):
-            result: HandlerResult = handler(change, cfg)
+        if no_smc:
+            result: HandlerResult = handler(change, None)
+        else:
+            from webapp.smc_tls_client import smc_session
+            with smc_session(cfg):
+                result = handler(change, cfg)
     except BaseException as exc:
         # Catch BaseException to handle KeyboardInterrupt/SystemExit too —
         # ensures the row is marked push_failed instead of stuck in "pushing".
@@ -2416,6 +2430,20 @@ def _handle_cert_dns_verify(change, cfg) -> HandlerResult:
     except Exception as exc:
         log.exception("cert_dns_verify handler raised")
         return HandlerResult(success=False, error=str(exc))
+
+
+# ── Switch port actions (2026-11-16) ─────────────────────────────────────
+
+@register_handler("switch_port_action", smc_session=False)
+def _handle_switch_port_action(change, cfg) -> HandlerResult:
+    """A queued switch port action (shutdown, PoE cycle, VLAN …). No SMC
+    session — `cfg` is None. webapp/switch_actions.execute_change re-runs
+    the WHOLE pre-check on a fresh read (eligibility, no-op detection),
+    sends the action in one session, verifies it and saves only when asked.
+    Never retried here: a lost connection reports "outcome unknown"."""
+    from webapp.switch_actions import execute_change
+    ok, applied, detail, error = execute_change(change)
+    return HandlerResult(success=ok, applied=applied, detail=detail, error=error)
 
 
 # ── SmcObject registry reconciliation ────────────────────────────────────

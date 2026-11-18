@@ -230,6 +230,8 @@
                     <td class="small" data-sort-value="{{ a.last_seen_at.isoformat() if a.last_seen_at else '' }}">
                         {{ a.last_seen_at.strftime('%Y-%m-%d %H:%M') if a.last_seen_at else '—' }}</td>
                     <td class="text-end text-nowrap">
+                        <a href="{{ url_for('switches.port_pick', asset_id=a.id) }}"
+                           class="btn btn-sm btn-outline-warning" title="Ports / port actions"><i class="bi bi-ethernet"></i></a>
                         <a href="{{ url_for('switches.asset_edit', asset_id=a.id) }}"
                            class="btn btn-sm btn-outline-light" title="Edit"><i class="bi bi-pencil"></i></a>
                         <form method="POST" action="{{ url_for('switches.asset_delete', asset_id=a.id) }}"

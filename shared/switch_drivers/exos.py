@@ -22,8 +22,9 @@ import re
 from typing import Optional
 
 from . import normalise_mac
-from .contract import ContractDriver, Operation, capabilities_say_switch, cmd, neighbor, \
-    norm_poe_state, result_output
+from .contract import Action, ActionBuild, ContractDriver, Operation, bool_arg, \
+    capabilities_say_switch, cmd, description_arg, neighbor, norm_poe_state, result_output, step, \
+    vlan_id_arg
 
 # ---------------------------------------------------------------------------
 # shared regexes
@@ -223,6 +224,9 @@ class ExosDriver(ContractDriver):
             "vlan_memberships": [], "lldp": None, "last_link_change": None,
             "mac_learning": None, "link_ups": None, "link_downs": None, "virtual_router": None,
             "lag_role": None, "lag_master": None, "lag_members": [],
+            # Only the `Description String:` line (what `configure ports P
+            # description-string` sets) — not the display string. None = absent.
+            "description_string": None,
         }
         section = None
         for raw in (text or "").splitlines():
@@ -260,6 +264,8 @@ class ExosDriver(ContractDriver):
             elif low.startswith("description string:") or low.startswith("display string:"):
                 d["description"] = _unquote(line.split(":", 1)[1])
                 d["display_string"] = d["description"]
+                if low.startswith("description string:"):
+                    d["description_string"] = d["description"]
             elif low.startswith("type:"):
                 d["type"] = line.split(":", 1)[1].strip()
             elif low.startswith("admin state:"):
@@ -877,7 +883,8 @@ class ExosDriver(ContractDriver):
                     "power_w": raw.get("power_w"), "max_w": raw.get("max_w"),
                     "class": raw.get("class"), "priority": raw.get("priority"),
                     "fault": raw.get("fault"), "device": None,
-                    "volts": raw.get("volts"), "current_ma": raw.get("current_ma")}
+                    "volts": raw.get("volts"), "current_ma": raw.get("current_ma"),
+                    "admin_mode": admin.lower() if admin else None}
         return Operation("poe_port", (cmd("poe_port", port=p),), parse)
 
     def op_neighbors(self) -> Operation:
@@ -925,3 +932,234 @@ class ExosDriver(ContractDriver):
             return {"model": d.get("model"), "version": d.get("version"), "serial": d.get("serial"),
                     "base_mac": d.get("system_mac"), "system_name": d.get("sysname")}
         return Operation("identity", commands, parse)
+
+    # ----- show vlan ---------------------------------------------------------
+
+    # "Scalo_TVCC0     10   ------------------------------------------------  ANY    5 /10  VR-Default"
+    _VLAN_ROW = re.compile(r"^\s*(?P<name>[A-Za-z][^\s]*)\s+(?P<vid>\d{1,4})\s+\S")
+
+    def parse_vlans(self, text: str) -> list[dict]:
+        """Rows of `show vlan` → [{"name", "vlan_id"}]. UNVERIFIED layout
+        (no capture yet): a row is a name starting with a letter followed by
+        the VID column. A name the table truncates keeps its marker
+        (e.g. a trailing ">") and is refused by the action allow-list."""
+        out = []
+        for line in (text or "").splitlines():
+            m = self._VLAN_ROW.match(line)
+            if m and m.group("name").lower() not in ("name", "total"):
+                vid = _int(m.group("vid"))
+                if vid is not None and 1 <= vid <= 4095:
+                    out.append({"name": m.group("name"), "vlan_id": vid})
+        return out
+
+    def op_vlan_info(self, vlan_id) -> Operation:
+        vid = vlan_id_arg(vlan_id)
+
+        def parse(results):
+            rows = self.parse_vlans(result_output(results[0] if results else {}))
+            hit = next((r for r in rows if r["vlan_id"] == vid), None)
+            if hit is not None:
+                return {"vlan_id": vid, "exists": True, "name": hit["name"]}
+            return {"vlan_id": vid, "exists": False if rows else None, "name": None}
+        return Operation("vlan_info", (cmd("vlans_all"),), parse)
+
+    # =======================================================================
+    # Port actions (contract.ACTIONS) — UNVERIFIED against a device. Config
+    # lines are ids of SWITCH_ACTION_COMMANDS["exos"]; EXOS has no config
+    # mode, every line runs at the admin prompt.
+    # =======================================================================
+
+    def _check_parse(self, op_name: str, port: str):
+        op = self.operation(op_name, port=port)
+        return lambda output: op.parse([{"output": output}])
+
+    @staticmethod
+    def _vlan_name_ok(name) -> bool:
+        return bool(name) and re.fullmatch(r"[A-Za-z][A-Za-z0-9_.\-]{0,31}", str(name)) is not None
+
+    @staticmethod
+    def _pd_read(pd) -> bool:
+        """True when a port detail was actually read (the parser fills `port`
+        even from empty output — an admin / link state proves a real answer)."""
+        pd = pd or {}
+        return pd.get("admin_state") is not None or pd.get("link_state") is not None
+
+    @staticmethod
+    def _memberships(pd: dict) -> tuple[list, list]:
+        mems = (pd or {}).get("vlan_memberships") or []
+        return ([m for m in mems if not m.get("tagged")], [m for m in mems if m.get("tagged")])
+
+    def act_poe_cycle(self, port) -> Action:
+        p = self._port_arg(port)
+        poe_check = self._check_parse("poe_port", p)
+
+        def build(pre):
+            poe = pre.get("poe") or {}
+            state, admin = poe.get("state"), poe.get("admin_enabled")
+            if state is None and admin is None:
+                return ActionBuild(refusal=f"port {p} reports no PoE (or the switch has none)")
+            if admin is False or state == "disabled":
+                return ActionBuild(refusal=f"PoE is disabled on port {p} — nothing to cycle")
+
+            def verify(parsed):
+                off, on = parsed.get("off") or {}, parsed.get("on") or {}
+                off_ok = off.get("state") == "disabled" or off.get("admin_enabled") is False
+                on_ok = on.get("admin_enabled") is True and on.get("state") not in (None, "disabled")
+                observed = f"off: {off.get('state') or '?'}; restored: {on.get('state') or '?'}"
+                return off_ok and on_ok, observed
+            return ActionBuild(
+                steps=(step("cfg_poe_disable", port=p), step("chk_poe_port", port=p), step("step_pause"),
+                       step("cfg_poe_enable", port=p), step("chk_poe_port", port=p)),
+                checks={1: ("off", poe_check), 4: ("on", poe_check)}, verify=verify,
+                before=f"PoE {state or '?'}" + (f" ({poe.get('power_w')} W)" if poe.get("power_w") else ""),
+                after="PoE off, wait, PoE enabled again (prior mode: enabled)")
+        return Action("poe_cycle", p, {}, f"Power-cycle PoE on port {p}", build,
+                      danger="The device on this port loses power for several seconds.")
+
+    def act_port_set_admin(self, port, enabled) -> Action:
+        p, on = self._port_arg(port), bool_arg(enabled)
+        detail_check = self._check_parse("port_detail", p)
+
+        def build(pre):
+            cur = (pre.get("port_detail") or {}).get("admin_enabled")
+            if cur is None:
+                return ActionBuild(refusal=f"the switch did not report port {p}'s admin state")
+            word = "enabled" if cur else "disabled"
+            if cur == on:
+                return ActionBuild(noop=True, before=word, after=word)
+
+            def verify(parsed):
+                got = (parsed.get("port") or {}).get("admin_enabled")
+                return got is on, "enabled" if got else ("disabled" if got is False else "?")
+            return ActionBuild(
+                steps=(step("cfg_port_enable" if on else "cfg_port_disable", port=p),
+                       step("chk_port_info", port=p)),
+                checks={1: ("port", detail_check)}, verify=verify, before=word,
+                after="enabled" if on else "disabled")
+        return Action("port_set_admin", p, {"enabled": on},
+                      f"{'Enable (no shutdown)' if on else 'Shut down'} port {p}", build,
+                      danger="" if on else "The device on this port loses its link.")
+
+    def act_access_vlan_set(self, port, vlan_id) -> Action:
+        p, vid = self._port_arg(port), vlan_id_arg(vlan_id)
+        detail_check = self._check_parse("port_detail", p)
+
+        def build(pre):
+            pd, v = pre.get("port_detail") or {}, pre.get("vlan") or {}
+            if not self._pd_read(pd):
+                return ActionBuild(refusal=f"could not read port {p}'s detail")
+            untagged, tagged = self._memberships(pd)
+            if tagged:
+                return ActionBuild(refusal=f"port {p} carries tagged VLANs (a trunk) — the access "
+                                           f"VLAN is changed only on access ports")
+            if len(untagged) > 1:
+                return ActionBuild(refusal=f"port {p} has several untagged VLANs — change it by hand")
+            before = (f"VLAN {untagged[0].get('vlan_id')} ({untagged[0].get('name')})" if untagged
+                      else "no VLAN")
+            if untagged and untagged[0].get("vlan_id") == vid:
+                return ActionBuild(noop=True, before=before, after=before)
+            if v.get("exists") is None:
+                return ActionBuild(refusal="could not read the switch's VLAN table")
+            if v.get("exists") is False:
+                return ActionBuild(refusal=f"VLAN {vid} does not exist on this switch")
+            if not self._vlan_name_ok(v.get("name")):
+                return ActionBuild(refusal=f"VLAN {vid}'s name {v.get('name')!r} cannot be used in a "
+                                           f"command safely")
+            steps = []
+            if untagged:
+                old = untagged[0].get("name")
+                if not self._vlan_name_ok(old):
+                    return ActionBuild(refusal=f"the current VLAN's name {old!r} cannot be used in a "
+                                               f"command safely")
+                steps.append(step("cfg_vlan_delete_port", vlan_name=old, port=p))
+            steps += [step("cfg_vlan_add_untagged", vlan_name=v["name"], port=p),
+                      step("chk_port_info", port=p)]
+
+            def verify(parsed):
+                u, t = self._memberships(parsed.get("port") or {})
+                ids = [m.get("vlan_id") for m in u]
+                return ids == [vid] and not t, (f"untagged {ids or 'none'}"
+                                                + (f", tagged {[m.get('vlan_id') for m in t]}" if t else ""))
+            return ActionBuild(steps=tuple(steps), checks={len(steps) - 1: ("port", detail_check)},
+                               verify=verify, before=before, after=f"VLAN {vid} ({v['name']})")
+        return Action("access_vlan_set", p, {"vlan_id": vid}, f"Set port {p}'s access VLAN to {vid}",
+                      build, reads={"vlan": self.op_vlan_info(vid)},
+                      danger="The device on this port moves to another network.")
+
+    def act_port_description_set(self, port, text) -> Action:
+        p, t = self._port_arg(port), description_arg(text)
+        detail_check = self._check_parse("port_detail", p)
+
+        def build(pre):
+            if not self._pd_read(pre.get("port_detail")):
+                return ActionBuild(refusal=f"could not read port {p}'s detail")
+            cur = (pre.get("port_detail") or {}).get("description_string") or ""
+            if cur == t:
+                return ActionBuild(noop=True, before=repr(cur), after=repr(cur))
+
+            def verify(parsed):
+                got = (parsed.get("port") or {}).get("description_string") or ""
+                return got == t, repr(got)
+            first = (step("cfg_description", port=p, text=t) if t
+                     else step("cfg_description_clear", port=p))
+            return ActionBuild(steps=(first, step("chk_port_info", port=p)),
+                               checks={1: ("port", detail_check)}, verify=verify,
+                               before=repr(cur), after=repr(t))
+        return Action("port_description_set", p, {"text": t},
+                      f"Set port {p}'s description to {t!r}" if t else f"Clear port {p}'s description",
+                      build)
+
+    def act_trunk_vlan(self, port, vlan_id, add) -> Action:
+        p, vid, add = self._port_arg(port), vlan_id_arg(vlan_id), bool_arg(add)
+        detail_check = self._check_parse("port_detail", p)
+
+        def build(pre):
+            pd, v = pre.get("port_detail") or {}, pre.get("vlan") or {}
+            untagged, tagged = self._memberships(pd)
+            tagged_ids = [m.get("vlan_id") for m in tagged]
+            before = f"tagged {tagged_ids or 'none'}"
+            if not tagged:
+                return ActionBuild(refusal=f"port {p} carries no tagged VLAN — it is not a trunk")
+            if vid in [m.get("vlan_id") for m in untagged]:
+                return ActionBuild(refusal=f"VLAN {vid} is port {p}'s untagged (native) VLAN")
+            if add:
+                if vid in tagged_ids:
+                    return ActionBuild(noop=True, before=before, after=before)
+                if v.get("exists") is not True:
+                    return ActionBuild(refusal=(f"VLAN {vid} does not exist on this switch"
+                                                if v.get("exists") is False
+                                                else "could not read the switch's VLAN table"))
+                name = v.get("name")
+                first = step("cfg_vlan_add_tagged", vlan_name=name, port=p) \
+                    if self._vlan_name_ok(name) else None
+            else:
+                if vid not in tagged_ids:
+                    return ActionBuild(noop=True, before=before, after=before)
+                name = next(m.get("name") for m in tagged if m.get("vlan_id") == vid)
+                first = step("cfg_vlan_delete_port", vlan_name=name, port=p) \
+                    if self._vlan_name_ok(name) else None
+            if first is None:
+                return ActionBuild(refusal=f"VLAN {vid}'s name {name!r} cannot be used in a command safely")
+
+            def verify(parsed):
+                _u, t = self._memberships(parsed.get("port") or {})
+                ids = [m.get("vlan_id") for m in t]
+                return (vid in ids) is add, f"tagged {ids or 'none'}"
+            after = sorted(set(tagged_ids) | {vid}) if add else [x for x in tagged_ids if x != vid]
+            return ActionBuild(steps=(first, step("chk_port_info", port=p)),
+                               checks={1: ("port", detail_check)}, verify=verify, before=before,
+                               after=f"tagged {after or 'none'}")
+        return Action("trunk_vlan", p, {"vlan_id": vid, "add": add},
+                      f"{'Add' if add else 'Remove'} VLAN {vid} {'to' if add else 'from'} trunk port {p}",
+                      build, reads={"vlan": self.op_vlan_info(vid)},
+                      danger="" if add else "Traffic of that VLAN stops on this port.")
+
+    def save_action(self) -> ActionBuild:
+        """`save configuration` — answers its "(y/N)" with y (the only
+        question ever answered). Saves EVERYTHING in the running config,
+        including other people's unsaved changes."""
+        def verify(parsed):
+            out = ((parsed.get("save") or {}).get("output") or "").lower()
+            return ("saved" in out and "success" in out), (out.strip().splitlines() or ["(no output)"])[-1][:200]
+        return ActionBuild(steps=(step("cfg_save"),), checks={0: ("save", lambda o: {"output": o})},
+                           verify=verify, before="running config", after="saved to the startup config")

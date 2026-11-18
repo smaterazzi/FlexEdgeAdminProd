@@ -285,6 +285,14 @@ def _migrate_post_create(db, app):
             ("discovered_via_port", "VARCHAR(64) NOT NULL DEFAULT ''"),
             ("discovered_protocol", "VARCHAR(8) NOT NULL DEFAULT ''"),
             ("discovery_state", "VARCHAR(16) NOT NULL DEFAULT ''"),
+            # Port actions (2026-11-16): the privileged credential of this switch.
+            ("action_credential_id",
+             "INTEGER REFERENCES switch_credentials(id) ON DELETE SET NULL"),
+        )),
+        ("switch_credentials", (
+            # Port actions (2026-11-16): privileged credentials are used only
+            # for actions and never for reads.
+            ("is_privileged", "BOOLEAN NOT NULL DEFAULT 0"),
         )),
         ("engine_scan_hosts", (
             ("switch_ip", "VARCHAR(45) NOT NULL DEFAULT ''"),

@@ -1036,6 +1036,11 @@ class SwitchCredential(db.Model):
     is_default = db.Column(db.Boolean, default=False, nullable=False)
     os_family = db.Column(db.String(32), default="", nullable=False)   # hint: exos | voss | isw | ""
     notes = db.Column(db.Text, default="", nullable=False)
+    # Port actions (2026-11-16): a PRIVILEGED credential (IOS privilege 15 /
+    # EXOS admin) used ONLY for actions; reads never use it, actions never use
+    # a read credential. `is_default` is per (Domain, is_privileged).
+    # Created / edited / deleted by a Super Admin only.
+    is_privileged = db.Column(db.Boolean, default=False, nullable=False)
     created_by_id = db.Column(db.Integer, db.ForeignKey("users.id", ondelete="SET NULL"),
                               nullable=True)
     created_at = db.Column(db.DateTime, default=_utcnow, nullable=False)
@@ -1094,6 +1099,12 @@ class SwitchAsset(db.Model):
     credential_id = db.Column(db.Integer,
                               db.ForeignKey("switch_credentials.id", ondelete="SET NULL"),
                               nullable=True)                                 # NULL = Domain default
+    # Port actions (2026-11-16): the PRIVILEGED credential used for actions on
+    # this switch; NULL = the Domain's privileged default. Never a read
+    # credential (switch_assets.credential_for(asset, purpose="action")).
+    action_credential_id = db.Column(db.Integer,
+                                     db.ForeignKey("switch_credentials.id", ondelete="SET NULL"),
+                                     nullable=True)
     # Topology role (Locate redesign 2026-10-28, webapp/switch_topology.py):
     # core | distribution | access | "" (unknown). Not a security boundary —
     # Domain Admins edit it. role_source "operator" is never overwritten by
@@ -1128,6 +1139,7 @@ class SwitchAsset(db.Model):
 
     domain = db.relationship("Domain", foreign_keys=[domain_id])
     credential = db.relationship("SwitchCredential", foreign_keys=[credential_id])
+    action_credential = db.relationship("SwitchCredential", foreign_keys=[action_credential_id])
 
     @property
     def uplinks(self) -> list:
