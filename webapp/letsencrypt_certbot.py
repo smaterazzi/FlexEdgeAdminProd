@@ -45,12 +45,13 @@ CERTBOT_BIN = os.environ.get("CERTBOT_BIN", "/usr/bin/certbot")
 # writable bind-mount used by every FEA deployment. `/config/` is also
 # what `/admin/backup` includes, so the account key + cert lineage
 # back up with the rest of the FEA state (Q12).
-CERTBOT_CONFIG_DIR = os.environ.get("CERTBOT_CONFIG_DIR",
-                                    "/config/letsencrypt")
-CERTBOT_WORK_DIR = os.environ.get("CERTBOT_WORK_DIR",
-                                  "/config/letsencrypt-work")
-CERTBOT_LOGS_DIR = os.environ.get("CERTBOT_LOGS_DIR",
-                                  "/config/letsencrypt-logs")
+# Resolved by shared/paths.py: $CERTBOT_* env vars win, else under the config
+# dir ($DATA_DIR/config — the old /config mount).
+from shared import paths as _paths
+
+CERTBOT_CONFIG_DIR = _paths.certbot_config_dir()
+CERTBOT_WORK_DIR = _paths.certbot_work_dir()
+CERTBOT_LOGS_DIR = _paths.certbot_logs_dir()
 
 # Webroot. nginx/Traefik in front MUST serve
 # `http://<host>/.well-known/acme-challenge/*` from this directory OR
@@ -58,8 +59,7 @@ CERTBOT_LOGS_DIR = os.environ.get("CERTBOT_LOGS_DIR",
 # blueprint reads from this same path). The operator-facing
 # deployment-guide.md spells out the one-line proxy rule under the LE
 # section.
-WEBROOT = os.environ.get("CERTBOT_WEBROOT",
-                         "/config/letsencrypt-webroot")
+WEBROOT = _paths.certbot_webroot()
 
 # Default subprocess timeout — single-domain HTTP-01 normally completes
 # in 20-60s. 5 minutes covers the worst case (LE backend slow / staging

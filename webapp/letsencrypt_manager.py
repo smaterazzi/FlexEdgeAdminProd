@@ -150,7 +150,7 @@ def account_view():
             log.warning(
                 "LE: registering ACME account at LE — this can block up "
                 "to 300s. If gunicorn 504s before completion, bump "
-                "--timeout in docker/Dockerfile CMD (current default is "
+                "--timeout in the Dockerfile CMD (current default is "
                 "120s) and retry. Tracking ticket: LE hygiene 2026-05-29."
             )
             from webapp.letsencrypt_certbot import register_account

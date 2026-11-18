@@ -5,7 +5,8 @@
 #  Installs FlexEdgeAdmin natively on Ubuntu/Debian:
 #    1. Python 3.12+ virtualenv at /opt/flexedge/venv
 #    2. Application code at /opt/flexedge/
-#    3. Config + DB + encryption key at /etc/flexedge/
+#    3. Config + DB + encryption key at /etc/flexedge/ (CONFIG_DIR), other
+#       persisted data (projects, agents) at /var/lib/flexedge (DATA_DIR)
 #    4. systemd service running gunicorn on 127.0.0.1:8088
 #    5. nginx reverse proxy (with optional Let's Encrypt TLS)
 #
@@ -28,6 +29,7 @@ fail()  { echo -e "${RED}    ✗${NC} $1"; }
 # ── Defaults ─────────────────────────────────────────────────────────────
 INSTALL_DIR="${INSTALL_DIR:-/opt/flexedge}"
 CONFIG_DIR="${CONFIG_DIR:-/etc/flexedge}"
+DATA_DIR="${DATA_DIR:-/var/lib/flexedge}"
 SERVICE_USER="${SERVICE_USER:-flexedge}"
 DOMAIN="${DOMAIN:-}"
 PORT="${PORT:-8088}"
@@ -119,7 +121,11 @@ AZURE_TENANT_ID=
 AZURE_CLIENT_ID=
 AZURE_CLIENT_SECRET=
 
-# Paths (standalone layout)
+# Paths (standalone layout — shared/paths.py): the config dir holds the
+# database, encryption key, tokens and certbot state; the data root holds
+# migration projects and the remote-agent registry.
+CONFIG_DIR=${CONFIG_DIR}
+DATA_DIR=${DATA_DIR}
 DATABASE_URL=sqlite:///${CONFIG_DIR}/flexedge.db
 ENCRYPTION_KEY_FILE=${CONFIG_DIR}/encryption.key
 APP_TITLE=FlexEdgeAdmin
@@ -128,9 +134,19 @@ ENVEOF
     warn "Created ${CONFIG_DIR}/.env — fill in AZURE_* values before starting"
 else
     ok ".env already exists"
+    # Upgrade from a pre-DATA_DIR install: pin the two roots so nothing is
+    # written under the (read-only) install dir. Existing values win.
+    for _kv in "CONFIG_DIR=${CONFIG_DIR}" "DATA_DIR=${DATA_DIR}"; do
+        if ! grep -q "^${_kv%%=*}=" "$CONFIG_DIR/.env"; then
+            printf '%s\n' "$_kv" >> "$CONFIG_DIR/.env"
+            ok "Added ${_kv} to ${CONFIG_DIR}/.env"
+        fi
+    done
 fi
 
-chown -R "$SERVICE_USER":"$SERVICE_USER" "$CONFIG_DIR"
+mkdir -p "$DATA_DIR"
+chmod 750 "$DATA_DIR"
+chown -R "$SERVICE_USER":"$SERVICE_USER" "$CONFIG_DIR" "$DATA_DIR"
 ok "Config directory ready"
 
 # ── Step 6: systemd service ──────────────────────────────────────────────
@@ -148,10 +164,12 @@ Group=${SERVICE_USER}
 WorkingDirectory=${INSTALL_DIR}/webapp
 Environment=PYTHONPATH=${INSTALL_DIR}
 EnvironmentFile=${CONFIG_DIR}/.env
+# Same gunicorn flags as the Dockerfile / restart.sh — one worker (-w 1) is mandatory
+# (scan jobs, SMC cache, terminals and the agent pool are process-local).
 ExecStart=${INSTALL_DIR}/venv/bin/gunicorn \\
-    --workers 2 \\
+    --preload -w 1 -k gthread --threads 32 \\
     --bind 127.0.0.1:${PORT} \\
-    --timeout 120 \\
+    --timeout 360 \\
     --access-logfile - \\
     --error-logfile - \\
     app:app
@@ -163,7 +181,7 @@ NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
-ReadWritePaths=${CONFIG_DIR}
+ReadWritePaths=${CONFIG_DIR} ${DATA_DIR}
 
 [Install]
 WantedBy=multi-user.target
@@ -234,6 +252,7 @@ echo -e "${GREEN}═════════════════════
 echo ""
 echo "  Install dir:   ${INSTALL_DIR}"
 echo "  Config dir:    ${CONFIG_DIR}"
+echo "  Data dir:      ${DATA_DIR}"
 echo "  Service user:  ${SERVICE_USER}"
 echo "  Service:       flexedge.service"
 echo "  Port:          127.0.0.1:${PORT} (gunicorn)"

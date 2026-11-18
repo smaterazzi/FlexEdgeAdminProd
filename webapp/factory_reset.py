@@ -20,7 +20,8 @@ What survives the reset
 What gets wiped
 ---------------
 Every row in every other table. Every filesystem artifact the app owns
-under ``/config/`` other than ``flexedge.db`` + ``encryption.key`` +
+under the config dir (``$DATA_DIR/config``, see shared/paths.py) other
+than ``flexedge.db`` + ``encryption.key`` +
 ``platform_settings``. Every in-process cache section.
 
 Atomic-ish: the DB wipe is one transaction. Filesystem wipes are
@@ -42,6 +43,8 @@ from flask import current_app
 
 from shared.db import db
 from shared.encryption import KEY_FILE
+from shared import paths as _paths
+from shared.paths import env_path
 from webapp.models import (
     ApiKey, Domain, DhcpActivityLog, DhcpDeployment, DhcpEngineCredential,
     DhcpEngineSshAccess, DhcpReservation, DhcpScope,
@@ -116,11 +119,11 @@ def build_backup_zip(prefix: str = "flexedge-backup") -> tuple[bytes, str]:
     file errors log + swallow so one bad symlink doesn't abort the
     whole snapshot.
     """
-    db_path = current_app.config["SQLALCHEMY_DATABASE_URI"].replace("sqlite:///", "")
-    key_path = os.environ.get("ENCRYPTION_KEY_FILE", KEY_FILE)
+    db_path = _paths.sqlite_path(current_app.config["SQLALCHEMY_DATABASE_URI"]) or ""
+    key_path = env_path("ENCRYPTION_KEY_FILE", KEY_FILE)
     # LE-Q5 = B — full certbot state under one parent dir; default
     # matches the LE.2 hotfix in webapp/letsencrypt_certbot.py.
-    le_root = os.environ.get("CERTBOT_CONFIG_DIR", "/config/letsencrypt")
+    le_root = _paths.certbot_config_dir()
     # V1 follow-up — projects dir is resolved by the project_manager
     # so the env override + Docker-default + dev-fallback all match.
     try:
@@ -374,7 +377,7 @@ def _wipe_filesystem(report: ResetReport) -> None:
     sginfo archives, scan log files, and webhook bearer tokens.
     Never touches flexedge.db or encryption.key.
     """
-    config_dir = Path(current_app.config.get("CONFIG_DIR") or "/config")
+    config_dir = Path(current_app.config.get("CONFIG_DIR") or _paths.config_dir())
 
     # sginfo archives
     sginfo_dir = config_dir / "sginfo"

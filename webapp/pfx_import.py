@@ -68,12 +68,12 @@ log = logging.getLogger(__name__)
 # for tests or non-standard deployments. The parent `/config/` is the
 # writable bind-mount the operator already has, and the backup ZIP
 # (factory_reset.build_backup_zip) descends into it.
-_DEFAULT_PFX_DIR = "/config/imported-certs"
 
 
 def pfx_root() -> Path:
     """Resolve the PFX import root from the environment."""
-    return Path(os.environ.get("FEA_PFX_DIR", _DEFAULT_PFX_DIR))
+    from shared.paths import pfx_dir
+    return Path(pfx_dir())
 
 
 @dataclass

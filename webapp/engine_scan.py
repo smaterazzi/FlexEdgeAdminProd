@@ -40,6 +40,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Callable, Optional
 
+from shared import paths as _paths
+
 from webapp.dhcp_ssh import SSHTarget, SSHCredential, ssh_connect
 
 log = logging.getLogger(__name__)
@@ -347,14 +349,14 @@ def scan_log_dir() -> str:
     """Where per-scan debug log files land.
 
     Picks (in order): ``$FEA_SCAN_LOG_DIR`` if set, then
-    ``/config/logs`` if it exists or can be created, then
+    ``<config_dir>/logs`` (shared/paths.py) if it exists or can be created, then
     ``/tmp/flexedge-scan-logs``. The chosen dir is created with
     `mkdir -p` semantics so callers don't need a guard. Falls back
     to /tmp on any permission error.
     """
     candidates = [
         os.environ.get("FEA_SCAN_LOG_DIR"),
-        "/config/logs",
+        str(_paths.scan_log_dir()),
         "/tmp/flexedge-scan-logs",
     ]
     for path in candidates:

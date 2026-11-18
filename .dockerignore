@@ -1,0 +1,76 @@
+# FlexEdgeAdmin — Docker build context guard (Application Portal spec §4.1)
+#
+# Everything listed here never reaches the build context, so it can never be
+# baked into the image Coolify / compose build: secrets, runtime state, the
+# git history, venvs, the generated public release. The Dockerfile COPYs only
+# requirements.txt, shared/ webapp/ cli/ scripts/ agent/, CHANGELOG.md and the
+# optional .version.json — keep those OUT of this file.
+
+# VCS + CI metadata
+.git
+.gitignore
+.gitattributes
+.github/
+
+# Python runtime junk
+**/__pycache__/
+**/*.py[cod]
+*.egg-info/
+.venv/
+venv/
+env/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Secrets — never in an image; Coolify / compose inject env vars at runtime
+.env
+.env.*
+.env.coolify
+**/encryption.key
+**/xiqse.env
+**/switches.env
+
+# Runtime state the container must create fresh, not inherit from the host:
+# the data root, the legacy config dir (DB, key, tokens, certbot state — the
+# *.example templates stay), databases, logs, launcher files
+data/
+config/*
+!config/*.example
+!config/.env.example
+conf-files/
+logs/
+*.log
+*.db
+*.db-*
+*.sqlite
+*.sqlite3
+.pid
+webapp/projects/
+
+# Not needed at runtime (the image runs the app; tests, docs and the kit stay
+# in the repo)
+tests/
+docs/
+remote-agent-kit/
+FlexEdgeAdminProd/
+.claude/
+
+# Portal doctor / publish tooling artifacts (not app source)
+.portal-doctor/
+.portal-doctor.json
+PORTAL_DOCTOR_*.md
+portal-doctor.py
+portal-doctor.run
+
+# Build output
+dist/
+build/
+
+# OS + editor noise
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

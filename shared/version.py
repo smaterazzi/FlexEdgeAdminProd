@@ -20,6 +20,13 @@ from datetime import datetime, timezone
 from functools import lru_cache
 from pathlib import Path
 
+# Application Portal identity (spec v1.3.0 §2.1): the `app` field of GET
+# /health, registered in the portal as Expected Identity. A slug, stable
+# across deploys and version bumps — DO NOT CHANGE without updating the
+# portal registration in the same change.
+APP_IDENTITY = "flexedge-admin"
+DEFAULT_PORT = 8088
+
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 VERSION_FILE = PROJECT_ROOT / ".version.json"
 
@@ -54,11 +61,18 @@ def get_version() -> dict:
         }
     Cached — resolved once per process.
     """
-    # 1. Env vars first (Docker build-time injection by deploy.sh / make dev)
-    version = os.environ.get("FLEXEDGE_VERSION", "").strip()
-    commit = os.environ.get("FLEXEDGE_COMMIT", "").strip()
-    commit_full = os.environ.get("FLEXEDGE_COMMIT_FULL", "").strip() or commit
-    build_date = os.environ.get("FLEXEDGE_BUILD_DATE", "").strip()
+    # 1. Env vars first (Docker build-time injection by deploy.sh / make dev).
+    #    The Dockerfile's ARG defaults ("dev" / "unknown") count as unset, so
+    #    an image built without build args (Coolify) falls through to the
+    #    stamped .version.json instead of reporting dev/unknown.
+    def _env(name: str) -> str:
+        value = os.environ.get(name, "").strip()
+        return "" if value in ("dev", "unknown") else value
+
+    version = _env("FLEXEDGE_VERSION")
+    commit = _env("FLEXEDGE_COMMIT")
+    commit_full = _env("FLEXEDGE_COMMIT_FULL") or commit
+    build_date = _env("FLEXEDGE_BUILD_DATE")
 
     # 2. Committed .version.json (stamped by pack-release.sh → reaches Coolify
     #    and other CI/CD deploys that build from the public repo directly)

@@ -6,6 +6,26 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [2.2.0-dev] - 2026-04-29 → 2026-07-22
 
+### Application Portal compatibility — one data root, non-root image, `/health`, `restart.sh` (2026-11-18)
+
+FlexEdgeAdmin now meets the Application Portal contract (spec v1.3.0, target Portal + Coolify): `portal doctor` reports **compliant** on the release folder, with only the optional structured-logging item skipped.
+
+- **`GET /health`** — public, no login. Body `{"status": "healthy", "app": "flexedge-admin", "version": …, "git_sha": …}` with no per-request field; 200 when the database answers, 503 (`"status": "unhealthy"`) otherwise. `/version` is unchanged. The identity slug `flexedge-admin` and the default port 8088 are fixed.
+- **One data root.** Everything the app stores — database, encryption key, webhook tokens, MAC-vendor DB, scan logs, sgInfo archives, PFX imports, certbot state, migration projects, the remote-agent registry — now lives under `DATA_DIR` (`/app/data` in the image, `./data` in a checkout), resolved in one place (`shared/paths.py`). The config part is `$DATA_DIR/config` (`CONFIG_DIR` to move it). Every existing per-file override (`DATABASE_URL`, `ENCRYPTION_KEY_FILE`, `CERTBOT_*`, `FEA_*`, `FLEXEDGE_*_DIR`, `USERS_CONFIG`, `TENANTS_CONFIG`) still wins. A checkout whose `./config` already holds the database or the key keeps using it.
+- **Image.** The `Dockerfile` moved to the repository root. It runs as a **non-root user (uid 10001)**, listens on **`$PORT`** (default 8088), health-checks `/health`, and also ships the OpenSSH client (switch CLI runner). A `.dockerignore` keeps secrets, runtime data and the git history out of the build.
+- **Compose** (dev, production overlay, Coolify) builds the root `Dockerfile`, mounts the config volume at **`/app/data/config`** (was `/config`) and runs a one-shot **`flexedge-init`** service that hands `/app/data` to uid 10001 before the app starts. Health checks use `/health`.
+- **`restart.sh`** at the repository root starts the app without Docker (`./restart.sh -p 8088`): same gunicorn flags as the image, `.pid` file, idempotent restart. `python webapp/app.py` accepts `-p` and defaults to port 8088 (was 5000).
+- An image built without build arguments (Coolify) now reports the stamped release version instead of `dev` / `unknown`.
+- Standalone installer: pins `CONFIG_DIR` / `DATA_DIR` (`/var/lib/flexedge`) in `.env`, adds the data dir to the unit's writable paths, and uses the same gunicorn flags as the image (one worker).
+
+**Upgrade notes — read before the first upgrade.** Take an Admin Portal → **Backup** first. No data is moved or converted and the schema is unchanged, but: (1) the config volume / `./config` is now mounted at `/app/data/config` — the shipped compose files do this for you, a custom compose file must be changed (the app refuses to start, with the fix in the log, if it finds the database still at `/config`); (2) the process is no longer root — `flexedge-init` re-owns the volumes to uid 10001 on every start, so on a Linux host `./config` and `./data` become owned by uid 10001; (3) `DATABASE_URL=sqlite:////config/flexedge.db` / `ENCRYPTION_KEY_FILE=/config/encryption.key` left in an old `.env` still work (mapped onto `/app/data/config` with a warning) — remove them; (4) the container port follows `$PORT`; (5) host certbot lineages read via `CERTBOT_LIVE_DIR=/etc/letsencrypt/live` must be readable by uid 10001. Step-by-step procedure and rollback per deployment option: [docs/deployment-guide.md § Upgrading an existing deployment](docs/deployment-guide.md#upgrading-an-existing-deployment-data_dir-layout--non-root-image).
+
+### Repository housekeeping (2026-11-18)
+
+- Removed the legacy standalone TLS app folder (replaced long ago by the TLS Manager inside the webapp) and unused AI-assistant helper files.
+- `config/oui.json` (the MAC-vendor database) is no longer tracked: the app downloads it with **Refresh** on Engines → Tools → Scan; an existing local copy keeps working.
+- A `.env` backup file is no longer tracked, and `.env.backup-*` is ignored.
+
 ### Switch port actions — the first switch WRITE capability (UNVERIFIED on hardware, 2026-11-16)
 
 Five actions on a switch port, for Extreme EXOS / Switch Engine and Cisco classic IOS 12.x: **PoE power-cycle**, **shutdown / no shutdown**, **access VLAN**, **description**, and **add / remove one VLAN** on a trunk port (the allowed list is never replaced). Optional **save to startup configuration**, off by default. Operator guide: [docs/Switches-PortActions.md](docs/Switches-PortActions.md). **No real switch was contacted while this was written** — every command is derived from vendor documentation and exercised against a fake switch CLI only; run the guide's first-real-action checklist on a lab port of each vendor first.

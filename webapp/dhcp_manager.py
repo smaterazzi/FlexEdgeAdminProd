@@ -625,10 +625,11 @@ def get_phase0_validation():
 def init_dhcp_manager(app):
     """Ensure the Bearer token for webhook endpoints exists on disk.
 
-    Matches the TLS Manager's `/config/.tls_api_token` convention, but with a
+    Matches the TLS Manager's `<config_dir>/.tls_api_token` convention, but with a
     separate token so DHCP and TLS scopes can be rotated independently.
     """
-    token_file = Path(app.config.get("CONFIG_DIR", "/config")) / ".dhcp_api_token"
+    from shared import paths as _paths
+    token_file = _paths.dhcp_token_file(app.config.get("CONFIG_DIR"))
     if token_file.exists():
         app.config["DHCP_API_TOKEN"] = token_file.read_text().strip()
     else:

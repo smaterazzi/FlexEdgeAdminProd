@@ -227,8 +227,11 @@ else
     print_ok ".env already exists"
 fi
 
-# Create data directory
-mkdir -p data/projects
+# Create the host folders the compose file bind-mounts into the container's
+# data root (/app/data): ./config → /app/data/config, ./data/projects,
+# ./data/agents. The one-shot flexedge-init service chowns them to the
+# container user (uid 10001) on every `up`.
+mkdir -p config data/projects data/agents
 mkdir -p conf-files
 
 # ── Step 3: Validate configuration ─────────────────────────────────────

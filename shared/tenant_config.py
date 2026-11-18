@@ -14,10 +14,10 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
-DEFAULT_TENANTS_PATH = os.environ.get(
-    "TENANTS_CONFIG",
-    str(Path(__file__).resolve().parent.parent / "config" / "tenants.json"),
-)
+# $TENANTS_CONFIG, else <config_dir>/tenants.json (shared/paths.py).
+from shared.paths import tenants_config as _tenants_config
+
+DEFAULT_TENANTS_PATH = _tenants_config()
 
 
 @dataclass

@@ -42,15 +42,17 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
+from shared import paths as _paths
 from shared.db import db
 from webapp.models import EngineSginfoCollection
 
 log = logging.getLogger(__name__)
 
-# Where archives live on disk. /config is the volume-mounted directory
+# Where archives live on disk: $FLEXEDGE_SGINFO_DIR, else <config_dir>/sginfo
+# (shared/paths.py). The config dir is the volume-mounted directory
 # (same place flexedge.db and encryption.key live), so archives survive
 # container restarts and ride the existing backup workflow.
-ARCHIVE_ROOT = Path(os.environ.get("FLEXEDGE_SGINFO_DIR", "/config/sginfo"))
+ARCHIVE_ROOT = Path(_paths.sginfo_dir())
 
 # Per-file viewer cap. Most things in sginfo (configs, recent logs,
 # routing dumps, /etc/*, /data/config/*) fit under 2 MiB easily; cores

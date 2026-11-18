@@ -20,10 +20,10 @@ MAGIC = b"FXEK"
 VERSION = b"\x01"
 HEADER_LEN = len(MAGIC) + len(VERSION)
 
-KEY_FILE = os.environ.get(
-    "ENCRYPTION_KEY_FILE",
-    os.path.join(os.path.dirname(__file__), "..", "config", "encryption.key"),
-)
+# $ENCRYPTION_KEY_FILE, else <config_dir>/encryption.key (shared/paths.py).
+from shared.paths import encryption_key_file as _encryption_key_file
+
+KEY_FILE = _encryption_key_file()
 
 
 class EncryptionKeyError(Exception):

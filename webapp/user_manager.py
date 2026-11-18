@@ -17,10 +17,10 @@ from pathlib import Path
 
 log = logging.getLogger(__name__)
 
-USERS_FILE = os.environ.get(
-    "USERS_CONFIG",
-    str(Path(__file__).resolve().parent.parent / "config" / "users.json"),
-)
+# $USERS_CONFIG, else <config_dir>/users.json (shared/paths.py).
+from shared.paths import users_config as _users_config
+
+USERS_FILE = _users_config()
 
 
 # ── DB-backed implementations ───────────────────────────────────────────

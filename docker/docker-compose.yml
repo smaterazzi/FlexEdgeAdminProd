@@ -12,12 +12,42 @@
 # CLI usage:
 #   docker compose -f docker/docker-compose.yml exec flexedge-web \
 #     python /app/cli/connect.py --tenant prod --api-key YOUR_KEY
+#
+# Data layout (Application Portal spec §4.3): the image keeps everything under
+# DATA_DIR=/app/data. The host folders are unchanged — ./config (database,
+# encryption key, certbot state, ...) is now mounted at /app/data/config
+# (was /config), ./data/projects and ./data/agents at the same paths as before.
+# The app runs as uid 10001; `flexedge-init` (same image, root, runs once per
+# `up`) chowns /app/data — i.e. these host folders — to 10001:10001 first, so
+# folders written by the old root-run image stay writable. On a Linux host
+# that means ./config and ./data become owned by uid 10001: use sudo to edit
+# them by hand (Docker Desktop on macOS/Windows hides this).
 
 services:
+  # One-shot ownership fix-up, then exits. The web service waits for it.
+  flexedge-init:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+      args:
+        FLEXEDGE_VERSION:     ${FLEXEDGE_VERSION:-dev}
+        FLEXEDGE_COMMIT:      ${FLEXEDGE_COMMIT:-unknown}
+        FLEXEDGE_COMMIT_FULL: ${FLEXEDGE_COMMIT_FULL:-unknown}
+        FLEXEDGE_BUILD_DATE:  ${FLEXEDGE_BUILD_DATE:-unknown}
+    user: "0:0"
+    restart: "no"
+    command: ["sh", "-c", "mkdir -p /app/data/config /app/data/projects /app/data/agents && chown -R 10001:10001 /app/data"]
+    healthcheck:
+      disable: true
+    volumes:
+      - ../config:/app/data/config
+      - ../data/projects:/app/data/projects
+      - ../data/agents:/app/data/agents
+
   flexedge-web:
     build:
       context: ..
-      dockerfile: docker/Dockerfile
+      dockerfile: Dockerfile
       args:
         FLEXEDGE_VERSION:     ${FLEXEDGE_VERSION:-dev}
         FLEXEDGE_COMMIT:      ${FLEXEDGE_COMMIT:-unknown}
@@ -25,20 +55,26 @@ services:
         FLEXEDGE_BUILD_DATE:  ${FLEXEDGE_BUILD_DATE:-unknown}
     container_name: flexedge-admin
     restart: unless-stopped
+    depends_on:
+      flexedge-init:
+        condition: service_completed_successfully
     ports:
-      - "${PORT:-8088}:8088"
+      - "${PORT:-8088}:${PORT:-8088}"
 
     volumes:
-      # Config directory: database, encryption key, and legacy JSON files
-      - ../config:/config
+      # Config directory: database, encryption key, certbot state, tokens,
+      # archives (host ./config — mounted at /config before the DATA_DIR layout)
+      - ../config:/app/data/config
       # Migration project data — bind mount for persistence
       - ../data/projects:/app/data/projects
       # Remote-agent registry (key hashes, device bindings, restart mirror) — must
       # persist or every agent has to re-enroll after each redeploy
       - ../data/agents:/app/data/agents
       # FortiGate config files (optional — for migration reference)
-      - ../conf-files:/config/conf-files:ro
-      # Let's Encrypt — for TLS Manager feature (certbot-managed certificates)
+      - ../conf-files:/app/conf-files:ro
+      # Host certbot lineages (optional; only read when CERTBOT_LIVE_DIR is set
+      # to /etc/letsencrypt/live — the app runs as uid 10001, so the private
+      # keys must be readable by it)
       - /etc/letsencrypt:/etc/letsencrypt:ro
 
     env_file:
@@ -49,8 +85,8 @@ services:
       - PORT=${PORT:-8088}
 
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8088/login"]
+      test: ["CMD-SHELL", "curl -fsS http://localhost:$${PORT:-8088}/health || exit 1"]
       interval: 30s
       timeout: 5s
       retries: 3
-      start_period: 15s
+      start_period: 20s

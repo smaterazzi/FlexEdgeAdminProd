@@ -155,7 +155,8 @@ def _smc_cfg_from_tenant(tenant: Tenant, api_key: ApiKey,
 
 def init_tls_manager(app):
     """Call from app startup to register TLS_API_TOKEN for webhook auth."""
-    token_file = Path(app.config.get("CONFIG_DIR", "/config")) / ".tls_api_token"
+    from shared import paths as _paths
+    token_file = _paths.tls_token_file(app.config.get("CONFIG_DIR"))
     if token_file.exists():
         app.config["TLS_API_TOKEN"] = token_file.read_text().strip()
     else:
@@ -251,7 +252,8 @@ def certificates_list():
     # the certbot live dir are still listed; they're host-level, not
     # Domain-level.
     managed = _certs_in_active_domain(domain_id)
-    live_dir = current_app.config.get("CERTBOT_LIVE_DIR", "/etc/letsencrypt/live")
+    from shared import paths as _paths
+    live_dir = current_app.config.get("CERTBOT_LIVE_DIR") or _paths.certbot_live_dir()
     discovered = discover_certificates(live_dir)
     managed_domains = {c.domain for c in managed}
     return render_template(

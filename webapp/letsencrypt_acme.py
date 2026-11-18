@@ -99,7 +99,8 @@ class AcmeError(Exception):
 # ── Helpers ──────────────────────────────────────────────────────────────
 
 def _certbot_config_dir() -> str:
-    return os.environ.get("CERTBOT_CONFIG_DIR", "/config/letsencrypt")
+    from shared.paths import certbot_config_dir
+    return certbot_config_dir()
 
 
 def _account_dir(is_staging: bool) -> Path:

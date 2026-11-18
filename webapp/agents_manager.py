@@ -42,18 +42,14 @@ TASK_TYPES = ("ping", "netsight-query", "switch-query", "switch-action", "subnet
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 _AGENT_SCRIPT = _REPO_ROOT / "agent" / "remote_agent.py"
-_DOCKER_DATA_DIR = Path("/app/data")
 
 
 def _resolve_data_dir() -> Path:
-    """Same resolution as webapp/project_manager.py: env override →
-    /app/data (Docker bind-mount) → <repo>/data (dev)."""
-    override = os.environ.get("FLEXEDGE_AGENTS_DIR", "").strip()
-    if override:
-        return Path(override)
-    if _DOCKER_DATA_DIR.exists():
-        return _DOCKER_DATA_DIR / "agents"
-    return _REPO_ROOT / "data" / "agents"
+    """The pool's directory (shared/paths.py): $FLEXEDGE_AGENTS_DIR →
+    $DATA_DIR/agents (/app/data/agents in the image, <repo>/data/agents
+    locally)."""
+    from shared.paths import agents_dir
+    return agents_dir()
 
 
 # ── Pool singleton ───────────────────────────────────────────────────────

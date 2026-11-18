@@ -38,3 +38,12 @@ data/
 projects/
 *.log
 conf-files/
+
+# restart.sh (Application Portal launcher) runtime files
+.pid
+restart.log
+
+# portal doctor tooling (scanner bundle, its unpacked home, generated plan)
+.portal-doctor/
+portal-doctor.run
+PORTAL_DOCTOR_PLAN.md

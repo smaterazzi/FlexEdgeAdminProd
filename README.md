@@ -49,6 +49,12 @@ First visit:
 
 **Check the running version:** sidebar footer shows `v{version} ({commit})`, or `curl https://admin.example.com/version` returns JSON. See [CLAUDE.md § Build Version](CLAUDE.md#build-version) for details.
 
+**Health:** `GET /health` (public) → `{"status": "healthy", "app": "flexedge-admin", "version": …, "git_sha": …}`; 503 when the database does not answer.
+
+**Data:** everything the app stores lives under one data root, `DATA_DIR` (`/app/data` in the Docker image, `./data` in a checkout). Upgrading an older Docker deployment: see [Upgrading an existing deployment](docs/deployment-guide.md#upgrading-an-existing-deployment-data_dir-layout--non-root-image).
+
+**Without Docker:** `./restart.sh -p 8088` starts the app with gunicorn (daemonized, writes `.pid`).
+
 ### CLI only (no Docker)
 
 ```bash

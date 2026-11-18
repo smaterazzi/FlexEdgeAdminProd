@@ -16,6 +16,7 @@ import shutil
 from datetime import datetime, timezone
 
 from shared.encryption import key_file_exists, generate_key_file, load_key, KEY_FILE
+from shared.paths import env_path
 
 log = logging.getLogger(__name__)
 
@@ -114,7 +115,7 @@ def init_database(app):
     """
     from shared.db import db
 
-    key_path = os.environ.get("ENCRYPTION_KEY_FILE", KEY_FILE)
+    key_path = env_path("ENCRYPTION_KEY_FILE", KEY_FILE)
 
     # 1. Ensure encryption key exists
     if not key_file_exists(key_path):

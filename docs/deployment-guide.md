@@ -37,6 +37,28 @@ The resulting `.env` must contain `FLASK_SECRET_KEY`, `AZURE_TENANT_ID`, `AZURE_
 
 ---
 
+## Data layout (all options)
+
+Everything FlexEdgeAdmin stores lives under **one data root**, `DATA_DIR` (Application Portal spec §4.3; resolver: `shared/paths.py`):
+
+| Path | Contents |
+| ---- | -------- |
+| `$DATA_DIR/config/` (= `CONFIG_DIR`) | `flexedge.db`, `encryption.key`, `.tls_api_token`, `.dhcp_api_token`, `oui.json`, `logs/` (scan debug logs), `sginfo/`, `imported-certs/`, `letsencrypt{,-work,-logs,-webroot}/`, optional `users.json` / `tenants.json` |
+| `$DATA_DIR/projects/` | Migration projects (manifests + uploaded FortiGate `.conf` files) |
+| `$DATA_DIR/agents/` | Remote-agent registry (`agents.json`) + restart mirror |
+
+| Where | `DATA_DIR` | Config dir |
+| ----- | ---------- | ---------- |
+| Docker image (options 2 and 3) | `/app/data` (set by the `Dockerfile`) | `/app/data/config` — the volume that was mounted at `/config` before |
+| Standalone (option 1) | `/var/lib/flexedge` | `/etc/flexedge` (`CONFIG_DIR`) |
+| Source checkout / `restart.sh` | `./data` in the repo | `./data/config` — or `./config` when that folder already holds `flexedge.db` / `encryption.key` (legacy dev checkouts keep working) |
+
+Every specific override still wins: `DATABASE_URL`, `ENCRYPTION_KEY_FILE`, `CERTBOT_*`, `FEA_SCAN_LOG_DIR`, `FEA_OUI_DB_PATH`, `FLEXEDGE_SGINFO_DIR`, `FEA_PFX_DIR`, `FLEXEDGE_PROJECTS_DIR`, `FLEXEDGE_AGENTS_DIR`, `USERS_CONFIG`, `TENANTS_CONFIG`. Inside the new image, a stale `/config/...` value left in an old `.env` is mapped onto `/app/data/config` (one warning in the log) because `/config` is no longer mounted.
+
+The container runs as **uid 10001** (`appuser`), listens on **`$PORT`** (default 8088) and answers **`GET /health`** (public): `{"status": "healthy", "app": "flexedge-admin", "version": ..., "git_sha": ...}` — 200 when the database answers, 503 otherwise. `/version` is unchanged.
+
+---
+
 ## Option 1 — Standalone install (no Docker)
 
 Native Python install behind the system's nginx. Best when Docker isn't an option or you prefer native services.
@@ -46,7 +68,7 @@ Native Python install behind the system's nginx. Best when Docker isn't an optio
 1. Installs Python 3.12, nginx, certbot
 2. Creates a `flexedge` system user (no login, no home)
 3. Installs code to `/opt/flexedge/`, creates a venv, installs dependencies
-4. Creates `/etc/flexedge/.env` with a generated Flask secret
+4. Creates `/etc/flexedge/.env` with a generated Flask secret, `CONFIG_DIR=/etc/flexedge` and `DATA_DIR=/var/lib/flexedge`
 5. Creates a systemd service (`flexedge.service`) binding gunicorn to `127.0.0.1:8088`
 6. Writes nginx site config proxying to gunicorn
 7. Enables and starts both services
@@ -91,6 +113,8 @@ sudo nano /etc/flexedge/.env            # edit config
 | `/etc/flexedge/.env` | Environment variables (chmod 640, owned by `flexedge`) |
 | `/etc/flexedge/flexedge.db` | SQLite database (auto-created on first run) |
 | `/etc/flexedge/encryption.key` | Fernet encryption key (auto-generated) |
+| `/etc/flexedge/letsencrypt*/`, `.tls_api_token`, ... | Everything else of the config dir (see [Data layout](#data-layout-all-options)) |
+| `/var/lib/flexedge/` | Data root: `projects/` (migration projects), `agents/` (remote-agent registry) |
 | `/etc/systemd/system/flexedge.service` | systemd unit |
 | `/etc/nginx/sites-available/flexedge` | nginx site config |
 
@@ -139,7 +163,8 @@ make prod
 
 ### Production stack
 
-- `flexedge-web` — gunicorn + Flask on internal port 8088
+- `flexedge-init` — one-shot: chowns `/app/data` (your `./config`, `./data/projects`, `./data/agents`) to uid 10001, then exits
+- `flexedge-web` — gunicorn + Flask on internal port 8088, non-root (uid 10001), healthcheck on `/health`
 - `nginx` — reverse proxy with TLS termination (ports 80, 443)
 - `certbot` — auto-renews Let's Encrypt certificates every 12h
 
@@ -171,6 +196,10 @@ For local development on a workstation, skip nginx/TLS and run in foreground wit
 ```
 
 Same guided bootstrap as production (Docker check, `.env` creation, optional `azure-setup.sh`), then `docker compose up --build` attached — Ctrl+C to stop. Access the app at `http://localhost:8088`.
+
+The dev compose bind-mounts the repo's `./config` at `/app/data/config` (it was `/config`) and `./data/projects`, `./data/agents` as before — your existing database and key are used as is. On a Linux workstation the `flexedge-init` step makes those folders owned by uid 10001; edit them with `sudo` afterwards (Docker Desktop on macOS / Windows hides the ownership change). An old `.env` that still says `DATABASE_URL=sqlite:////config/flexedge.db` keeps working (mapped with a warning) — delete those two path lines.
+
+Without Docker, `./restart.sh -p 8088` runs the same gunicorn command from the repo (venv: `~/.venvs/flexedgeadmin`, else `./venv`) and writes `.pid`; it reads `./.env` as plain `KEY=VALUE`.
 
 For CI or background use, `./deploy.sh --no-tls` runs the same stack detached.
 
@@ -237,9 +266,12 @@ The installer sets up Docker, Traefik, the Coolify dashboard, and a persistent d
    - Configures HTTP→HTTPS redirect
    - Routes traffic to the container's port 8088
 
-6. In the **Storages** tab, confirm the two persistent volumes are present:
-   - `flexedge-config` → mounted at `/config` (DB + encryption key)
+6. In the **Storages** tab, confirm the three persistent volumes are present:
+   - `flexedge-config` → mounted at `/app/data/config` (DB + encryption key + certbot state; was `/config` before the DATA_DIR layout)
    - `flexedge-data` → mounted at `/app/data/projects` (migration data)
+   - `flexedge-agents` → mounted at `/app/data/agents` (remote-agent registry)
+
+   The stack also runs `flexedge-init` — a one-shot container (same image, root) that chowns `/app/data` to uid 10001 and exits. Seeing it as *exited (0)* is expected. Health check path: `/health`.
 
 7. Click **Deploy** — Coolify pulls the repo, builds the image, starts the container, and provisions TLS
 
@@ -321,7 +353,7 @@ If the customer's `commit` doesn't match what you pushed, the update hasn't land
 
 ### 3g. Backup
 
-- The `flexedge-config` volume contains both the database and the encryption key — back this up regularly
+- The `flexedge-config` volume (mounted at `/app/data/config`) contains both the database and the encryption key — back this up regularly
 - Coolify → **Backups** tab → enable automated backups or configure S3 target
 
 ### Why this compose file has no nginx
@@ -333,6 +365,65 @@ If the customer's `commit` doesn't match what you pushed, the update hasn't land
 - TLS certificates are managed by Traefik's ACME provider, shared across all your apps
 
 If you try to use `docker-compose.prod.yml` (which has nginx) with Coolify, port 80/443 will conflict with Traefik.
+
+---
+
+## Upgrading an existing deployment (DATA_DIR layout / non-root image)
+
+The release that introduced the [data layout](#data-layout-all-options) changes **where the container mounts its data**, **who the process runs as** and **how the port is chosen**. No data is moved or converted and the database schema is unchanged — but read this once before the first upgrade.
+
+### What changes
+
+| | Before | After |
+| - | ------ | ----- |
+| Config volume / `./config` mounted at | `/config` | `/app/data/config` |
+| Projects, agents | `/app/data/projects`, `/app/data/agents` | unchanged |
+| Process user | root | `appuser`, uid 10001 |
+| Image | `docker/Dockerfile` | `Dockerfile` at the repo root |
+| Container port | hard-coded 8088 | `$PORT` (default 8088) |
+| Health check | `GET /login` | `GET /health` (public, JSON; `/version` unchanged) |
+| Path env defaults | `DATABASE_URL=sqlite:////config/flexedge.db` etc. baked into the image | derived from `DATA_DIR=/app/data`; an old `/config/...` value is mapped onto `/app/data/config` with a warning |
+
+**What the init service does.** Every compose file now starts `flexedge-init` first: the same image, run as root, `chown -R 10001:10001 /app/data`, then it exits. `flexedge-web` starts only after it exits successfully (`depends_on: condition: service_completed_successfully`). That is what makes volumes written by the old root-run image writable for uid 10001 — no manual step. It runs on every `up` and is idempotent.
+
+**Safety net.** If the app finds a database at the legacy `/config/flexedge.db` but none in `/app/data/config` (a custom compose file that still mounts the volume at `/config`), it **refuses to start** and logs the fix (mount it at `/app/data/config`, or set `CONFIG_DIR=/config`) instead of creating a fresh, empty database and encryption key.
+
+### Before you start (all options)
+
+1. Admin Portal → **Backup** → download the ZIP (database + encryption key + certbot state + projects + agent registry). Keep a copy of `.env` too.
+2. Note the current build: `curl -s https://<your-host>/version`.
+
+### Upgrade — Option 1 (Standalone)
+
+```bash
+cd /opt/flexedge-src && git pull
+sudo ./scripts/install-standalone.sh   # appends CONFIG_DIR=/etc/flexedge + DATA_DIR=/var/lib/flexedge
+                                       # to /etc/flexedge/.env, adds /var/lib/flexedge to the unit's
+                                       # ReadWritePaths, switches gunicorn to -w 1 --threads 32
+curl -fsS http://127.0.0.1:8088/health   # → {"status":"healthy","app":"flexedge-admin",...}
+```
+
+The database and key stay in `/etc/flexedge` (the existing `DATABASE_URL` / `ENCRYPTION_KEY_FILE` lines keep pointing there); certbot state, tokens and archives now land in `/etc/flexedge` too (`CONFIG_DIR`) — before, they defaulted to paths the hardened unit could not write. Migration projects now live in `/var/lib/flexedge/projects/`. **Rollback:** `git checkout <previous commit>` and re-run the installer; older builds ignore the extra `.env` lines (migration projects created meanwhile stay in `/var/lib/flexedge/projects`, which the old unit does not use).
+
+### Upgrade — Option 2 (Docker + nginx)
+
+```bash
+cd /opt/flexedge-admin && git pull
+./deploy.sh --update            # builds the root Dockerfile; flexedge-init chowns ./config + ./data
+docker compose -f docker/docker-compose.yml -f docker/docker-compose.prod.yml ps   # init: exited (0); web: healthy
+curl -fsS https://<your-host>/health && curl -s https://<your-host>/version
+```
+
+Your host folders (`./config`, `./data/projects`, `./data/agents`) are the same; only the mount point inside the container moved. They become owned by uid 10001 on the host — use `sudo` to edit them by hand. Delete the `DATABASE_URL=` / `ENCRYPTION_KEY_FILE=` lines from `.env` (they still work, with a warning). If you maintain your **own** compose file, change `./config:/config` to `./config:/app/data/config` and add the init service (copy it from `docker/docker-compose.yml`). If you set `CERTBOT_LIVE_DIR=/etc/letsencrypt/live`, the private keys there must be readable by uid 10001. **Rollback:** `git checkout <previous commit> && ./deploy.sh --update` — the old image runs as root and mounts `./config` at `/config` again; the ownership change does not bother it.
+
+### Upgrade — Option 3 (Coolify)
+
+1. Take the backup above (and/or a Coolify volume backup).
+2. **Redeploy** (or let auto-deploy pick up the push). Coolify rebuilds from the root `Dockerfile`; the same three named volumes are remounted (`flexedge-config` at `/app/data/config`); `flexedge-init` runs once and exits.
+3. Check: the app view shows `flexedge-web` healthy (and `flexedge-init` exited (0) — expected); `curl -fsS https://<your-host>/health`; `curl -s https://<your-host>/version` shows the new commit.
+4. If you had added `DATABASE_URL` / `ENCRYPTION_KEY_FILE` in the Coolify environment variables, remove them (they still work, with a warning). In the app settings you may set **Health check path** = `/health`.
+
+**Rollback:** in Coolify redeploy the previous commit (Deployments → older deployment → Redeploy, or pin the commit SHA). The volumes are untouched; the old image runs as root and mounts `flexedge-config` at `/config` again.
 
 ---
 
@@ -365,25 +456,25 @@ sudo -u flexedge /opt/flexedge/cli/smc.sh --tenant prod connect
 | `encryption.key` | Fernet encryption key | API keys become unreadable |
 | `.env` | Azure AD credentials, Flask secret | Must be recreated manually |
 | `data/projects/` | Migration project manifests + uploaded FortiGate `.conf` files | In-flight migrations lost (audit V1, 2026-05-29 — included in `/admin/backup` since LE.5.a) |
-| `/config/letsencrypt/` | Certbot state: account keys, lineages (live/archive), renewal config | Operator must re-register at LE AND re-issue every cert (LE.5.a, 2026-05-29 — included in `/admin/backup`) |
+| `<config dir>/letsencrypt/` | Certbot state: account keys, lineages (live/archive), renewal config | Operator must re-register at LE AND re-issue every cert (LE.5.a, 2026-05-29 — included in `/admin/backup`) |
 
 ### Location by deployment
 
 | Option | Path |
 | ------ | ---- |
-| Standalone | `/etc/flexedge/` + `/var/lib/flexedge/projects/` (or `$FLEXEDGE_PROJECTS_DIR`) |
-| Docker + nginx | `<project>/config/` + `<project>/data/projects/` (bind-mounted to `/app/data/projects/` in container) |
-| Coolify | Persistent volume `flexedge-config` (mounted at `/config`) + persistent volume for `/app/data/projects/` |
+| Standalone | `/etc/flexedge/` + `/var/lib/flexedge/projects/` + `/var/lib/flexedge/agents/` |
+| Docker + nginx | `<project>/config/` + `<project>/data/projects/` + `<project>/data/agents/` (bind-mounted to `/app/data/config/`, `/app/data/projects/`, `/app/data/agents/` in the container) |
+| Coolify | Persistent volumes `flexedge-config` (`/app/data/config`), `flexedge-data` (`/app/data/projects`), `flexedge-agents` (`/app/data/agents`) |
 
 ### Backup methods
 
-- **Admin Portal → Backup** (LE.5.a, 2026-05-29): downloads a ZIP with `flexedge.db` + `encryption.key` + the full `/config/letsencrypt/` tree (accounts / live / archive / renewal) + `data/projects/`. Restore is reissue-free for LE certs and preserves in-flight migrations. `.env` is the only critical file NOT in the ZIP (it contains operator-supplied secrets like Azure AD credentials — re-create from `config/.env.example` after restore).
-- **Manual**: copy `flexedge.db`, `encryption.key`, `.env`, `/config/letsencrypt/`, AND `data/projects/` from the location above to secure storage.
-- **Coolify**: use the built-in backup feature with S3 target; make sure the `data/projects/` volume AND the `/config/letsencrypt/` subtree are in the backup set.
+- **Admin Portal → Backup** (LE.5.a, 2026-05-29): downloads a ZIP with `flexedge.db` + `encryption.key` + the full `<config dir>/letsencrypt/` tree (accounts / live / archive / renewal) + `data/projects/` + the remote-agent registry. Restore is reissue-free for LE certs and preserves in-flight migrations. `.env` is the only critical file NOT in the ZIP (it contains operator-supplied secrets like Azure AD credentials — re-create from `config/.env.example` after restore).
+- **Manual**: copy `flexedge.db`, `encryption.key`, `.env`, `<config dir>/letsencrypt/`, AND `data/projects/` from the location above to secure storage.
+- **Coolify**: use the built-in backup feature with S3 target; make sure the `flexedge-data` volume AND the `flexedge-config` volume (which holds `letsencrypt/`) are in the backup set.
 
 ### Restore
 
-Place `flexedge.db`, `encryption.key`, `.env`, `/config/letsencrypt/`, and `data/projects/` in the correct location, then restart. All tenants, users, API keys, LE certs (no re-issuance needed), and in-flight migration projects are restored.
+Place `flexedge.db`, `encryption.key`, `.env`, `<config dir>/letsencrypt/`, and `data/projects/` in the correct location, then restart (in Docker the init service re-owns restored files to uid 10001 on the next `up`). All tenants, users, API keys, LE certs (no re-issuance needed), and in-flight migration projects are restored.
 
 Without `encryption.key`, API keys stored in the database are permanently irrecoverable. This is by design.
 
@@ -499,24 +590,24 @@ agent parks one worker thread during its long-poll; `-w 1` stays mandatory.
 
 The TLS Manager feature (`/tls/*`, admin-only) automates TLS certificate deployment onto Forcepoint NGFW engines. It can either:
 
-- Read certbot-managed certificates from `${CERTBOT_LIVE_DIR}` (default `/config/letsencrypt/live`) — the **legacy flow**, where you run certbot yourself (on the host or as a sidecar) and FEA discovers what's there; OR
-- Drive certbot itself via the built-in **Let's Encrypt CRUD** UI at `/tls/letsencrypt/*` (Roadmap item 5, landed 2026-05-11) — operator submits a request through the web UI, FEA's queue runner spawns `certbot certonly` against `/config/letsencrypt/`, and the resulting lineage is picked up by the same TLS deploy pipeline.
+- Read certbot-managed certificates from `${CERTBOT_LIVE_DIR}` (default `<config dir>/letsencrypt/live`) — the **legacy flow**, where you run certbot yourself (on the host or as a sidecar) and FEA discovers what's there; OR
+- Drive certbot itself via the built-in **Let's Encrypt CRUD** UI at `/tls/letsencrypt/*` (Roadmap item 5, landed 2026-05-11) — operator submits a request through the web UI, FEA's queue runner spawns `certbot certonly` against `<config dir>/letsencrypt/`, and the resulting lineage is picked up by the same TLS deploy pipeline.
 
 Both flows share the same `ManagedCertificate` table; you can mix them on the same deployment.
 
 ### Let's Encrypt CRUD setup (recommended for new deployments)
 
-The FEA Docker image bundles `certbot` and runs it under the unprivileged gunicorn user. To avoid the "Read-only file system: `/etc/letsencrypt/.certbot.lock`" failure mode, **certbot is redirected to `/config/letsencrypt/` and siblings** — all subdirectories of the existing `/config/` bind-mount that's already in `docker/docker-compose.yml`:
+The FEA Docker image bundles `certbot` and runs it under the unprivileged gunicorn user. To avoid the "Read-only file system: `/etc/letsencrypt/.certbot.lock`" failure mode, **certbot is redirected to `<config dir>/letsencrypt/` and siblings** (`/app/data/config/...` in the image) — all subdirectories of the persisted config volume that's already in `docker/docker-compose.yml`:
 
 | Env var | Default | What lives here |
 | ------- | ------- | --------------- |
-| `CERTBOT_CONFIG_DIR` | `/config/letsencrypt` | Account keys, cert lineage (`live/`, `archive/`, `renewal/`) |
-| `CERTBOT_WORK_DIR` | `/config/letsencrypt-work` | Transient state during issuance |
-| `CERTBOT_LOGS_DIR` | `/config/letsencrypt-logs` | Per-run certbot logs |
-| `CERTBOT_WEBROOT` | `/config/letsencrypt-webroot` | HTTP-01 challenge files; FEA's Flask app serves them at `/.well-known/acme-challenge/<token>` |
+| `CERTBOT_CONFIG_DIR` | `<config dir>/letsencrypt` | Account keys, cert lineage (`live/`, `archive/`, `renewal/`) |
+| `CERTBOT_WORK_DIR` | `<config dir>/letsencrypt-work` | Transient state during issuance |
+| `CERTBOT_LOGS_DIR` | `<config dir>/letsencrypt-logs` | Per-run certbot logs |
+| `CERTBOT_WEBROOT` | `<config dir>/letsencrypt-webroot` | HTTP-01 challenge files; FEA's Flask app serves them at `/.well-known/acme-challenge/<token>` |
 | `CERTBOT_LIVE_DIR` | `${CERTBOT_CONFIG_DIR}/live` | Where the TLS Manager's `certbot_reader` scans for trackable certs |
 
-All five paths are env-overridable from `.env`. The defaults Just Work for the standard Docker deployment because `/config/` is already mounted writable.
+All five paths are env-overridable from `.env`. The defaults Just Work for the standard Docker deployment because the config dir (`/app/data/config`) is already mounted writable for the container user.
 
 **HTTP-01 challenge proxy.** Let's Encrypt's validation servers fetch `http://<your-fqdn>/.well-known/acme-challenge/<token>` during issuance. nginx/Traefik in front of FEA MUST forward this path to FEA's gunicorn (the path lives on FEA's Flask app — see `acme_challenge_bp` in [webapp/letsencrypt_manager.py](../webapp/letsencrypt_manager.py)). For nginx, add this `location` block before any catch-all:
 
@@ -586,7 +677,7 @@ The webapp's own TLS is handled by Traefik and does not use certbot. To use TLS 
 1. Run certbot on the **host** and bind-mount `/etc/letsencrypt:/etc/letsencrypt:ro` into the Coolify container (add under "Persistent Storage" in Coolify UI), then set `CERTBOT_LIVE_DIR=/etc/letsencrypt/live` in `.env`
 2. Or run a dedicated certbot sidecar container that writes to a shared volume mounted into the FlexEdgeAdmin container
 
-For Coolify deployments the **Let's Encrypt CRUD flow above is usually simpler** — FEA owns everything under `/config/letsencrypt/` and the host doesn't need certbot at all.
+For Coolify deployments the **Let's Encrypt CRUD flow above is usually simpler** — FEA owns everything under `/app/data/config/letsencrypt/` and the host doesn't need certbot at all.
 
 ### Renewal hook (legacy — superseded by LE.3 scheduler for HTTP-01 certs)
 
@@ -601,7 +692,7 @@ The script calls `POST /tls/api/renew` with the renewed domain. All deployments 
 
 ### PFX / PKCS#12 import
 
-Third-party or vendor-issued certificates can be imported directly without certbot. Open **TLS Manager → Certificates → Import PFX**, upload a `.pfx` or `.p12` file and provide the password. FEA parses the bundle in-process, validates it (wrong password, expired cert, key/cert mismatch, and clobbering an active LE-tracked lineage are all refused with a specific error), then writes certbot-layout PEM files under `${FEA_PFX_DIR}` (default `/config/imported-certs/<slug>/`). A `ManagedCertificate` row is created and the cert appears immediately with a blue **PFX** source badge. Click **Deploy** on the cert row to run the standard 5-step engine pipeline — no changes to the deploy workflow.
+Third-party or vendor-issued certificates can be imported directly without certbot. Open **TLS Manager → Certificates → Import PFX**, upload a `.pfx` or `.p12` file and provide the password. FEA parses the bundle in-process, validates it (wrong password, expired cert, key/cert mismatch, and clobbering an active LE-tracked lineage are all refused with a specific error), then writes certbot-layout PEM files under `${FEA_PFX_DIR}` (default `<config dir>/imported-certs/<slug>/`). A `ManagedCertificate` row is created and the cert appears immediately with a blue **PFX** source badge. Click **Deploy** on the cert row to run the standard 5-step engine pipeline — no changes to the deploy workflow.
 
 Re-uploading a PFX with the same CN replaces the on-disk files and refreshes the DB row in place (no duplicate). PFX certs are excluded from the LE.3 auto-renewal sweep — renewal is operator-initiated; download a new PFX and re-import.
 
@@ -627,21 +718,21 @@ A lazy-sweep scheduler (same 1-hour gate pattern as LE.3) fires automatically wh
 
 ### Troubleshooting TLS Manager
 
-**No certificates in "Discovered"** — check the container can read `${CERTBOT_LIVE_DIR}` (default `/config/letsencrypt/live`):
+**No certificates in "Discovered"** — check the container can read `${CERTBOT_LIVE_DIR}` (default `<config dir>/letsencrypt/live`):
 
 ```bash
-docker exec flexedge-admin ls ${CERTBOT_LIVE_DIR:-/config/letsencrypt/live}
+docker exec flexedge-admin ls ${CERTBOT_LIVE_DIR:-/app/data/config/letsencrypt/live}
 ```
 
 Empty result + new-flow: no certs issued yet — submit one at `/tls/letsencrypt/new`. Empty result + legacy-flow: verify `CERTBOT_LIVE_DIR` in `.env` points at your external lineage directory and the bind-mount exposes it (read-only is fine for the legacy flow). Permission denied on the new flow: see the next entry.
 
-**Let's Encrypt CRUD fails with "Read-only file system: `/etc/letsencrypt/.certbot.lock`"** — certbot was launched against its compiled-in defaults instead of `/config/`. This was the LE.2 first-run bug surfaced 2026-05-11; the fix is in `webapp/letsencrypt_certbot.py` which now passes explicit `--config-dir` / `--work-dir` / `--logs-dir` to every invocation. If you hit this, your container is running pre-hotfix code — pull the latest image and restart.
+**Let's Encrypt CRUD fails with "Read-only file system: `/etc/letsencrypt/.certbot.lock`"** — certbot was launched against its compiled-in defaults instead of the config dir. This was the LE.2 first-run bug surfaced 2026-05-11; the fix is in `webapp/letsencrypt_certbot.py` which now passes explicit `--config-dir` / `--work-dir` / `--logs-dir` to every invocation. If you hit this, your container is running pre-hotfix code — pull the latest image and restart.
 
 **Let's Encrypt CRUD fails with "unauthorized" / HTTP-01 challenge timeout** — Let's Encrypt couldn't fetch the challenge file. Verify:
 
 - `http://<your-fqdn>/.well-known/acme-challenge/test` is reachable from the public internet (port 80 open, DNS pointing at the FEA host, no upstream HTTPS-only redirect)
 - nginx/Traefik forwards `/.well-known/acme-challenge/*` to FEA's gunicorn (the proxy rule shown earlier in this section)
-- The `CERTBOT_WEBROOT` directory exists and is writable inside the container (`ls /config/letsencrypt-webroot` from `docker exec`)
+- The `CERTBOT_WEBROOT` directory exists and is writable inside the container (`ls /app/data/config/letsencrypt-webroot` from `docker exec`)
 
 **Deployment fails with "SMC login failed"** — check the TLS dashboard's Activity Log for the full error. Most likely the tenant's Default Domain in Admin Portal doesn't match what the API key can access. For domain-scoped keys, the Admin Portal connection form auto-suggests the domain name from the API client name.
 
@@ -653,7 +744,7 @@ Empty result + new-flow: no certs issued yet — submit one at `/tls/letsencrypt
 
 **"Could not determine active policy" warning** — the engine has no installed policy. Run `firewall policy-upload --name <engine>` via CLI first, or assign a policy in SMC Management Client.
 
-**Renewal webhook returns 401** — the token in the deploy-hook script no longer matches `/config/.tls_api_token`. Regenerate the script from **TLS Manager → Renewal Hook** and re-install it.
+**Renewal webhook returns 401** — the token in the deploy-hook script no longer matches `<config dir>/.tls_api_token`. Regenerate the script from **TLS Manager → Renewal Hook** and re-install it.
 
 **Deployment succeeds but TLS inspection doesn't work** — verify the policy was actually uploaded (check the "Upload" step detail), the engine's TLS inspection is enabled in SMC Management Client (*{engine} → Add-Ons → TLS Inspection*), and the access rule isn't shadowed by a higher-priority rule (new rules are inserted at position 1 by default but the policy may have higher-priority rules above the auto-managed section).
 
@@ -685,7 +776,7 @@ The lease viewer (`/dhcp/scopes/<id>/leases`) carries a **Scan subnet** button n
 
 The button opens a small modal with three range options (Scope / Full subnet / Custom range). Anything bigger than /24 requires an explicit confirmation; hard cap at 4096 hosts (= /20). The scan runs in a background thread with a live progress bar + 10-line rolling log so big subnets don't block the page.
 
-**OUI vendor decoration.** Both the lease table and the discovered-host table show a vendor name alongside each MAC address (e.g. `00:50:56:… · VMware`). The OUI database is downloaded once from `$FEA_OUI_DB_URL` (default: maclookup.app JSON feed) and cached at `${FEA_OUI_DB_PATH:-/config/oui.json}`. A **Refresh OUI DB** button on the scan picker keeps it current; record count and age are shown in the picker's status card.
+**OUI vendor decoration.** Both the lease table and the discovered-host table show a vendor name alongside each MAC address (e.g. `00:50:56:… · VMware`). The OUI database is downloaded once from `$FEA_OUI_DB_URL` (default: maclookup.app JSON feed) and cached at `${FEA_OUI_DB_PATH:-<config dir>/oui.json}`. A **Refresh OUI DB** button on the scan picker keeps it current; record count and age are shown in the picker's status card.
 
 Full guide with the legend, filter buttons, and troubleshooting: [DHCP-SubnetScan.md](DHCP-SubnetScan.md).
 
@@ -874,7 +965,7 @@ sudo systemctl start flexedge
 rm config/flexedge.db; make dev
 
 # Option 3 — Coolify
-# Use the "Terminal" to delete /config/flexedge.db, then redeploy
+# Use the "Terminal" to delete /app/data/config/flexedge.db, then redeploy
 ```
 
 ### SMC connection fails

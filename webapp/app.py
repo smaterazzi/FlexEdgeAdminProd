@@ -22,7 +22,8 @@ Optional
 --------
   SMC_CONFIG   — Fallback smc_config.yml path (legacy; not used by the UI)
   FLASK_DEBUG  — Set to "1" to enable debug mode
-  PORT         — Listening port (default 5000)
+  PORT         — Listening port (default 8088; --port / -p wins)
+  DATA_DIR     — Data root (default <repo>/data; see shared/paths.py)
 
 Routes
 ------
@@ -215,11 +216,23 @@ log = logging.getLogger(__name__)
 # ── Database ────────────────────────────────────────────────────────────
 
 from shared.db import db
+from shared import paths as data_paths
 
-app.config["SQLALCHEMY_DATABASE_URI"] = os.environ.get(
-    "DATABASE_URL", f"sqlite:///{Path(__file__).resolve().parent.parent / 'config' / 'flexedge.db'}"
-)
+# One data root (Application Portal spec §4.3) — every persisted location is
+# resolved by shared/paths.py from $DATA_DIR (image: /app/data, local:
+# <repo>/data, legacy dev checkouts keep <repo>/config). Existing overrides
+# ($DATABASE_URL, $ENCRYPTION_KEY_FILE, $CONFIG_DIR, ...) still win.
+app.config["SQLALCHEMY_DATABASE_URI"] = data_paths.database_url()
 app.config["SQLALCHEMY_TRACK_MODIFICATIONS"] = False
+app.config.setdefault("CONFIG_DIR", str(data_paths.config_dir()))
+# Refuse to start next to an orphaned pre-DATA_DIR /config database rather
+# than create a fresh, empty one (and a fresh encryption key) beside it.
+data_paths.assert_data_layout(
+    data_paths.sqlite_path(app.config["SQLALCHEMY_DATABASE_URI"]))
+data_paths.ensure_layout()
+log.info("Data root %s · config dir %s · database %s",
+         data_paths.data_dir(), app.config["CONFIG_DIR"],
+         app.config["SQLALCHEMY_DATABASE_URI"])
 
 db.init_app(app)
 
@@ -293,19 +306,18 @@ app.register_blueprint(admin_bp)
 # ── TLS Manager ──────────────────────────────────────────────────────────
 
 from tls_manager import tls_bp, init_tls_manager
-app.config.setdefault("CONFIG_DIR", str(Path(__file__).resolve().parent.parent / "config"))
+# CONFIG_DIR is set above, from shared/paths.py.
 # Roadmap item 5 / Phase LE.2 hotfix (2026-05-11): certbot writes under
-# `/config/letsencrypt/live/` now (the bind-mounted writable volume),
-# NOT `/etc/letsencrypt/live/` (read-only inside the container). The
+# `<config_dir>/letsencrypt/live/` (the persisted volume — `/config` before
+# the DATA_DIR layout), NOT `/etc/letsencrypt/live/` (read-only inside the
+# container). The
 # legacy `CERTBOT_LIVE_DIR` config key still drives the certbot_reader
 # auto-discovery in TLS Manager, so we point it at the new location
 # unless the operator overrode it via env var. Existing host-mounted
 # certbot lineages (operators who ran certbot outside the container)
 # can still be picked up by setting `CERTBOT_LIVE_DIR=/etc/letsencrypt/live`
 # in .env.
-app.config.setdefault("CERTBOT_LIVE_DIR",
-                      os.environ.get("CERTBOT_LIVE_DIR",
-                                     "/config/letsencrypt/live"))
+app.config.setdefault("CERTBOT_LIVE_DIR", data_paths.certbot_live_dir())
 init_tls_manager(app)
 app.register_blueprint(tls_bp)
 
@@ -780,7 +792,7 @@ def _bypass_push_migration_batch(bypass_feature: str, audit_feature: str,
         f"deleted_on_success={deleted}.")})
 
 
-from shared.version import get_version
+from shared.version import APP_IDENTITY, DEFAULT_PORT, get_version
 _build_version = get_version()
 
 
@@ -805,6 +817,24 @@ def version_info():
     """Return JSON build version — safe to hit unauthenticated for health checks."""
     from flask import jsonify
     return jsonify(_build_version)
+
+
+# Application Portal contract (spec v1.3.0 §2): public GET /health with a
+# STABLE body — identity slug + build, nothing per-request (the portal hashes
+# it). 200 only when the database answers; 503 + the same identity otherwise.
+# No auth decorator, no SMC call; no before_request hook redirects it.
+@app.route("/health")
+def health():
+    from sqlalchemy import text
+    body = {"status": "healthy", "app": APP_IDENTITY,
+            "version": _build_version["version"], "git_sha": _build_version["commit"]}
+    try:
+        db.session.execute(text("SELECT 1"))
+    except Exception as exc:
+        db.session.rollback()
+        log.warning("/health: database check failed: %s", exc)
+        return jsonify(dict(body, status="unhealthy")), 503
+    return jsonify(body), 200
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -2758,7 +2788,9 @@ if __name__ == "__main__":
     import argparse
     parser = argparse.ArgumentParser(description="FlexEdgeAdmin — SMC Administration")
     parser.add_argument("--host",  default=os.environ.get("HOST", "0.0.0.0"))
-    parser.add_argument("--port",  type=int, default=int(os.environ.get("PORT", 5000)))
+    # Port precedence (Application Portal spec §1): --port/-p → $PORT → 8088.
+    parser.add_argument("-p", "--port", type=int,
+                        default=int(os.environ.get("PORT") or DEFAULT_PORT))
     parser.add_argument("--debug", action="store_true",
                         default=os.environ.get("FLASK_DEBUG", "0") == "1")
     args = parser.parse_args()

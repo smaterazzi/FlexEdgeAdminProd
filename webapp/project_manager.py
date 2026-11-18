@@ -4,13 +4,15 @@ Migration Project Manager
 CRUD operations for migration projects.
 Projects are persisted as JSON files in the resolved ``PROJECTS_DIR``.
 
-Resolution order (audit V1, 2026-05-29):
+Resolution order (shared/paths.py, DATA_DIR layout — was audit V1):
   1. ``$FLEXEDGE_PROJECTS_DIR`` env var, if set.
-  2. ``/app/data/projects/`` when ``/app/data/`` exists — this is the
-     Docker bind-mount target (see docker-compose.yml). Production
-     storage; survives container recreate.
-  3. ``webapp/projects/`` next to this file — dev/standalone fallback.
-     Gitignored, lives inside the source tree for hands-on debugging.
+  2. ``$DATA_DIR/projects/`` — ``/app/data/projects/`` in the image (the
+     Docker volume target, see docker-compose.yml), ``<repo>/data/projects/``
+     locally. Survives container recreate.
+
+``webapp/projects/`` (the pre-V1 dev/standalone location) is no longer
+written; ``_migrate_legacy_projects_dir`` moves its projects into the
+resolved dir once at boot.
 
 The pre-V1 default (``webapp/projects/`` only) wrote manifests inside
 the container's writable overlay layer in Docker deployments; every
@@ -37,21 +39,13 @@ from pathlib import Path
 log = logging.getLogger(__name__)
 
 _LEGACY_PROJECTS_DIR = Path(__file__).parent / "projects"
-_DOCKER_DATA_DIR = Path("/app/data/projects")
 
 
 def _resolve_projects_dir() -> Path:
     """Pick the live PROJECTS_DIR per the resolution order in the module
     docstring. Called at import time and cached in ``PROJECTS_DIR``."""
-    override = os.environ.get("FLEXEDGE_PROJECTS_DIR", "").strip()
-    if override:
-        return Path(override)
-    # Detect Docker by the existence of /app/data (the Dockerfile creates
-    # it explicitly). On non-Docker hosts /app rarely exists, so this
-    # check stays cheap and unambiguous.
-    if _DOCKER_DATA_DIR.parent.exists():
-        return _DOCKER_DATA_DIR
-    return _LEGACY_PROJECTS_DIR
+    from shared.paths import projects_dir
+    return projects_dir()
 
 
 PROJECTS_DIR = _resolve_projects_dir()

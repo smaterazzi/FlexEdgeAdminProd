@@ -367,9 +367,10 @@ AZURE_TENANT_ID=${CURRENT_TENANT}
 AZURE_CLIENT_ID=${CLIENT_ID}
 AZURE_CLIENT_SECRET=${CLIENT_SECRET}
 
-# ── Database ─────────────────────────────────────────────────────────────
-DATABASE_URL=sqlite:////config/flexedge.db
-ENCRYPTION_KEY_FILE=/config/encryption.key
+# ── Data root ────────────────────────────────────────────────────────────
+# Database, encryption key and every other persisted file live under
+# DATA_DIR (/app/data in the image, ./data locally — see shared/paths.py).
+# No path variables needed; set DATA_DIR / CONFIG_DIR only to relocate.
 
 # ── App branding (optional) ──────────────────────────────────────────────
 APP_TITLE=FlexEdgeAdmin

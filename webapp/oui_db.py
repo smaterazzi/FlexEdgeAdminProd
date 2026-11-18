@@ -13,9 +13,9 @@ Public surface:
     load_db()           one-shot load from disk into the in-memory dict
                         (call once at app boot)
 
-Storage path picks (in order): ``$FEA_OUI_DB_PATH`` → ``/config/oui.json``
-→ ``/tmp/flexedge-oui.json``. Write-tested on each candidate so a
-read-only ``/config`` mount fails over cleanly.
+Storage path picks (in order): ``$FEA_OUI_DB_PATH`` → ``<config_dir>/oui.json``
+(shared/paths.py) → ``/tmp/flexedge-oui.json``. Write-tested on each
+candidate so a read-only config mount fails over cleanly.
 
 Format support: parses BOTH the maclookup.app JSON shape AND the
 IEEE oui.csv format (auto-detect on download). Field-name variants
@@ -36,6 +36,8 @@ from datetime import datetime, timezone
 
 import requests
 
+from shared import paths as _paths
+
 log = logging.getLogger(__name__)
 
 DEFAULT_OUI_URL = os.environ.get(
@@ -48,7 +50,7 @@ def oui_db_path() -> str:
     """Pick a writable path for the local OUI DB file."""
     candidates = [
         os.environ.get("FEA_OUI_DB_PATH"),
-        "/config/oui.json",
+        str(_paths.oui_db_file()),
         "/tmp/flexedge-oui.json",
     ]
     for path in candidates:

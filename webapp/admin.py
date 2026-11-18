@@ -1061,11 +1061,11 @@ def migrate_json():
     import os
     from pathlib import Path
 
-    config_dir = Path(current_app.root_path).parent / "config"
+    from shared.paths import tenants_config, users_config
     results = {"tenants": 0, "users": 0, "api_keys": 0, "accesses": 0}
 
     # Migrate tenants
-    tenants_path = config_dir / "tenants.json"
+    tenants_path = Path(tenants_config())
     if tenants_path.is_file():
         with open(tenants_path) as f:
             raw_tenants = json.load(f)
@@ -1087,7 +1087,7 @@ def migrate_json():
         db.session.commit()
 
     # Migrate users
-    users_path = config_dir / "users.json"
+    users_path = Path(users_config())
     if users_path.is_file():
         with open(users_path) as f:
             raw_users = json.load(f)
