@@ -230,6 +230,13 @@
                     <td class="small" data-sort-value="{{ a.last_seen_at.isoformat() if a.last_seen_at else '' }}">
                         {{ a.last_seen_at.strftime('%Y-%m-%d %H:%M') if a.last_seen_at else '—' }}</td>
                     <td class="text-end text-nowrap">
+                        {% if a.is_active and a.ip in fdb_ready %}
+                        <a href="{{ url_for('switches.asset_fdb', asset_id=a.id) }}"
+                           class="btn btn-sm btn-outline-info js-fdb" title="MAC table — the hosts learned on this switch's ports"><i class="bi bi-table"></i></a>
+                        {% elif a.is_active %}
+                        <span class="btn btn-sm btn-outline-secondary disabled js-fdb-off" tabindex="-1"
+                              title="MAC table unavailable: {{ fdb_skipped.get(a.ip, 'may not be contacted') }}"><i class="bi bi-table"></i></span>
+                        {% endif %}
                         <a href="{{ url_for('switches.port_pick', asset_id=a.id) }}"
                            class="btn btn-sm btn-outline-warning" title="Ports / port actions"><i class="bi bi-ethernet"></i></a>
                         <a href="{{ url_for('switches.asset_edit', asset_id=a.id) }}"

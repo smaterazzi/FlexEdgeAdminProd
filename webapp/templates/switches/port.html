@@ -28,6 +28,11 @@
                name="port" value="{{ port }}" placeholder="{{ 'Gi0/5' if asset.os_family == 'ios' else '5 or 1:5' }}"
                maxlength="40" required>
         <button class="btn btn-sm btn-outline-light text-nowrap" type="submit"><i class="bi bi-search"></i> Open port</button>
+        {% if is_domain_admin %}
+        <a class="btn btn-sm btn-outline-info text-nowrap" id="port-fdb-link"
+           href="{{ url_for('switches.asset_fdb', asset_id=asset.id, port=port) if port else url_for('switches.asset_fdb', asset_id=asset.id) }}"
+           title="The MAC table of this switch{{ ' — this port only' if port }}"><i class="bi bi-table"></i> MAC table</a>
+        {% endif %}
     </form>
 
     {% if view %}

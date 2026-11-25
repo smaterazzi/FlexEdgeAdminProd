@@ -1,0 +1,40 @@
+{# Per-row "Locate" buttons for pages outside /switches/locate (DHCP scope,
+   leases viewer, MAC table). Import WITH CONTEXT (csrf_token):
+
+     {% from "switches/_locate.html" import locate_form, locate_button with context %}
+     {{ locate_form("scope-locate-form", "scope", scope.id) }}      ← once, OUTSIDE any other form
+     {{ locate_button("scope-locate-form", r.mac_address, r.ip_address) }}
+
+   The buttons point at the one standalone form through the HTML `form=`
+   attribute, so a button sitting inside another form (the leases viewer's
+   "Add to reservations" form) never submits that form and no form is ever
+   nested. The MAC rides as the clicked button's name/value; a tiny script
+   copies the row's IP into the form (without JS the Locate still runs, by
+   MAC only). `back` / `back_id` give the result page its "Back to …" link —
+   validated server-side against the active Domain. #}
+
+{% macro locate_form(form_id, back, back_id) -%}
+<form method="POST" action="{{ url_for('switches.locate_host_start') }}" id="{{ form_id }}" class="d-none js-locate-form">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+  <input type="hidden" name="ip" value="">
+  <input type="hidden" name="back" value="{{ back }}">
+  <input type="hidden" name="back_id" value="{{ back_id }}">
+</form>
+<script>
+(function () {
+  var f = document.getElementById({{ form_id|tojson }});
+  if (!f) return;
+  f.addEventListener("submit", function (ev) {
+    var b = ev.submitter;
+    f.querySelector('input[name="ip"]').value = (b && b.dataset && b.dataset.ip) || "";
+  });
+})();
+</script>
+{%- endmacro %}
+
+{% macro locate_button(form_id, mac, ip="", label="Locate") -%}
+<button type="submit" form="{{ form_id }}" name="mac" value="{{ mac }}" data-ip="{{ ip or '' }}"
+        class="btn btn-sm btn-outline-success js-locate"
+        title="Locate this host on a switch port (walks the Domain's switches from the core to its edge port)">
+  <i class="bi bi-geo-alt"></i>{% if label %} {{ label }}{% endif %}</button>
+{%- endmacro %}

@@ -318,12 +318,41 @@ def _check_stale_form_or_response(*, redirect_to: str = "dhcp.credentials_list")
     return redirect(url_for(redirect_to))
 
 
+def _in_active_domain(scope) -> bool:
+    """Domain-scoping (audit S4, 2026-11-25): a scope of another Domain reads
+    as "not found" — its existence is not leaked.
+
+    Fails CLOSED: no active Domain on the request → nothing is in scope. A
+    legacy row with no ``domain_id`` (pre-revamp data) has no provable owner,
+    so it is Super Admin only; a Super Admin re-running scope discovery
+    on its engine claims it for the active Domain (``scopes_discover``)."""
+    from flask import g
+    active = getattr(g, "domain", None)
+    if scope is None or active is None:
+        return False
+    if scope.domain_id is not None:
+        return scope.domain_id == active.id
+    try:
+        from webapp.auth_roles import is_super_admin
+        return bool(is_super_admin())
+    except Exception:
+        return False
+
+
 def _scope_or_404(scope_id: int) -> DhcpScope:
     scope = db.session.get(DhcpScope, scope_id)
-    if not scope:
+    if not scope or not _in_active_domain(scope):
         flash("Scope not found.", "danger")
         return None
     return scope
+
+
+def _reservation_in_domain(reservation_id: int):
+    """A reservation of the active Domain, else ``None`` (same rule)."""
+    res = db.session.get(DhcpReservation, reservation_id)
+    if res is None or not _in_active_domain(res.scope):
+        return None
+    return res
 
 
 def _scope_with_creds_or_redirect(scope_id: int) -> DhcpScope:
@@ -353,6 +382,24 @@ def _scope_with_creds_or_redirect(scope_id: int) -> DhcpScope:
         )
         return None
     return scope
+
+
+def _locate_context(scope: DhcpScope):
+    """Whether the scope / leases pages offer "Locate host" buttons:
+    None for users who may not run Locate (Domain Admin+ only, like the
+    /switches/locate routes) or a scope outside the active Domain, else
+    ``{"ready": bool, "configured": bool}`` (webapp.locate_host). Never
+    raises — a Locate hint must not break the DHCP page."""
+    try:
+        from webapp.auth_roles import is_domain_admin
+        domain = getattr(g, "domain", None)
+        if domain is None or scope.domain_id != domain.id or not is_domain_admin():
+            return None
+        from webapp.locate_host import locate_availability
+        return locate_availability(domain.id)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("locate availability for scope %s failed: %s", scope.id, exc)
+        return None
 
 
 def _lazy_backfill_subnet_cidr(scope: DhcpScope) -> bool:
@@ -791,14 +838,17 @@ def scopes_discover():
     stale = _check_stale_form_or_response(redirect_to="dhcp.scopes_list")
     if stale is not None:
         return stale
-    tenant_id = int(request.form["tenant_id"])
-    api_key_id = int(request.form["api_key_id"])
     engine_name = request.form["engine_name"].strip()
 
-    tenant = db.session.get(Tenant, tenant_id)
-    api_key = db.session.get(ApiKey, api_key_id)
-    if not tenant or not api_key:
-        flash("Tenant or API key not found.", "danger")
+    # Domain-Scoping (security review 2026-11-25): the Domain, its API key and
+    # the key's Tenant come from the ACTIVE Domain — the form's tenant_id /
+    # api_key_id are not trusted to pick whose rows get written (the stale-form
+    # guard above only tells the operator their page is out of date).
+    active = getattr(g, "domain", None)
+    api_key = active.api_key if active is not None else None
+    tenant = db.session.get(Tenant, api_key.tenant_id) if api_key is not None else None
+    if active is None or not tenant or not api_key:
+        flash("No active Domain — pick a Domain, then discover again.", "danger")
         return redirect(url_for("dhcp.scopes_list"))
 
     cfg = _smc_cfg(tenant, api_key)
@@ -806,7 +856,7 @@ def scopes_discover():
     # which expects a DICT-shaped cfg (not the SMCConfig dataclass).
     cfg_dict = _smc_cfg_dict(tenant, api_key)
     target = f"{tenant.name}/{api_key.name}/{engine_name}"
-    domain_id = _domain_id_for_form(tenant_id, api_key_id)
+    domain_id = active.id
     try:
         # Force a fresh walk + repopulate the shared ``scopes`` cache —
         # this is the operator's explicit "give me the truth from SMC"
@@ -823,7 +873,12 @@ def scopes_discover():
             if k in DhcpScopeInfo.__dataclass_fields__
         }) for d in scope_dicts]
 
-        added, updated = 0, 0
+        added, updated, conflicts = 0, 0, 0
+        try:
+            from webapp.auth_roles import is_super_admin
+            may_claim_legacy = bool(is_super_admin())
+        except Exception:
+            may_claim_legacy = False
         now = datetime.now(timezone.utc)
         for info in found:
             # Check both new (domain_id) and legacy (tenant_id) uniqueness to
@@ -836,11 +891,21 @@ def scopes_discover():
                 interface_id=info.interface_id,
             ).first()
             if existing is None:
-                existing = DhcpScope.query.filter_by(
+                legacy = DhcpScope.query.filter_by(
                     tenant_id=tenant.id,
                     engine_name=engine_name,
                     interface_id=info.interface_id,
                 ).first()
+                if legacy is not None:
+                    # The legacy UNIQUE(tenant, engine, interface) row. It is
+                    # NEVER taken from another Domain; a row with no Domain
+                    # has no provable owner, so only a Super Admin may claim
+                    # it. Otherwise: skip and report — never reassign.
+                    if legacy.domain_id is None and may_claim_legacy:
+                        existing = legacy
+                    else:
+                        conflicts += 1
+                        continue
             if existing:
                 existing.api_key_id = api_key.id
                 existing.domain_id = domain_id  # backfill if it was NULL on legacy rows
@@ -870,6 +935,11 @@ def scopes_discover():
         db.session.commit()
         _log_activity("scope", "discover", "ok", target,
                       f"Found {len(found)} scope(s); added {added}, updated {updated}.")
+        if conflicts:
+            flash(f"{conflicts} scope(s) on {engine_name} were skipped: a scope with the same "
+                  f"firewall and interface already exists outside this Domain. A Super Admin "
+                  f"can claim one that has no Domain by running discovery; one that belongs "
+                  f"to another Domain is left alone.", "warning")
         if found:
             flash(f"Discovered {len(found)} scope(s) on {engine_name} "
                   f"({added} new, {updated} updated).", "success")
@@ -1020,6 +1090,7 @@ def scope_detail(scope_id):
         reservations=reservations,
         recent_deploys=recent_deploys,
         deploy_running=deploy_running,
+        locate=_locate_context(scope),
         pagination={
             "page": page,
             "page_size": page_size,
@@ -1227,7 +1298,7 @@ def reservation_new(scope_id):
 @dhcp_bp.route("/reservations/<int:reservation_id>/edit", methods=["GET", "POST"])
 @admin_required
 def reservation_edit(reservation_id):
-    res = db.session.get(DhcpReservation, reservation_id)
+    res = _reservation_in_domain(reservation_id)
     if not res:
         flash("Reservation not found.", "danger")
         return redirect(url_for("dhcp.scopes_list"))
@@ -1515,7 +1586,7 @@ def reservations_bulk_delete(scope_id):
 @dhcp_bp.route("/reservations/<int:reservation_id>/delete", methods=["POST"])
 @admin_required
 def reservation_delete(reservation_id):
-    res = db.session.get(DhcpReservation, reservation_id)
+    res = _reservation_in_domain(reservation_id)
     if not res:
         flash("Reservation not found.", "danger")
         return redirect(url_for("dhcp.scopes_list"))
@@ -1626,7 +1697,7 @@ def reservation_retry_push(reservation_id):
     success: reservation transitions queued → pending; pending_change_id
     cleared. On repeat failure: last_error refreshed.
     """
-    res = db.session.get(DhcpReservation, reservation_id)
+    res = _reservation_in_domain(reservation_id)
     if not res:
         flash("Reservation not found.", "danger")
         return redirect(url_for("dhcp.scopes_list"))
@@ -2309,6 +2380,7 @@ def scope_leases(scope_id):
         creds_missing=creds_missing,
         other_domain_creds=other_domain_creds,
         leases_cache_meta=leases_cache_meta,
+        locate=_locate_context(scope),
     )
 
 

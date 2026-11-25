@@ -1,0 +1,248 @@
+{% extends "base.html" %}
+{% block title %}MAC table — {{ asset.name or asset.ip }}{% endblock %}
+
+{% block content %}
+{% from "switches/_locate.html" import locate_form, locate_button with context %}
+{% set f = view.filters %}
+{% set cv = view.cache %}
+<div class="filter-bar px-4 py-3 d-flex justify-content-between align-items-center flex-wrap gap-2">
+    <nav aria-label="breadcrumb">
+        <ol class="breadcrumb mb-0">
+            <li class="breadcrumb-item"><a href="{{ url_for('switches.switches_list') }}">Switches</a></li>
+            <li class="breadcrumb-item"><a href="{{ url_for('switches.assets_list') }}">Switch assets</a></li>
+            <li class="breadcrumb-item">{{ asset.name or asset.ip }} <code class="small">{{ asset.ip }}</code></li>
+            <li class="breadcrumb-item active">MAC table</li>
+        </ol>
+    </nav>
+    {% if view.ok %}
+    <div class="d-flex align-items-center gap-2 small" id="fdb-freshness">
+        {% if cv %}
+          {% if cv.served_from_cache %}
+          {% set age = cv.age_seconds|int %}
+          <span class="text-muted" id="fdb-cached" title="Served from the Live cache (the FDB snapshot is reused for a few minutes). Refresh asks the switch again.">
+            <i class="bi bi-database-check"></i> cached · {{ age if age < 60 else (age // 60) ~ ' min' }}{{ 's' if age < 60 }} ago</span>
+          {% else %}
+          <span class="text-success" id="fdb-fresh" title="Just read from the switch over SSH (locally or via a remote agent).">
+            <i class="bi bi-cloud-download"></i> fresh from the switch</span>
+          {% endif %}
+        {% endif %}
+        <a href="{{ url_for('switches.asset_fdb', asset_id=asset.id, refresh=1, port=f.port or None, vlan=f.vlan or None, q=f.q or None) }}"
+           class="btn btn-sm btn-outline-secondary" id="fdb-refresh" title="Read the MAC table from the switch again and repopulate the cache.">
+            <i class="bi bi-arrow-clockwise"></i> {{ 'Refresh from switch' if cv else 'Retry' }}</a>
+    </div>
+    {% endif %}
+</div>
+
+<div class="p-4">
+    {% with messages = get_flashed_messages(with_categories=true) %}
+    {% for category, msg in messages %}
+    <div class="alert alert-{{ category }} alert-dismissible fade show" role="alert">
+        {{ msg }}
+        <button type="button" class="btn-close" data-bs-dismiss="alert"></button>
+    </div>
+    {% endfor %}
+    {% endwith %}
+
+    <div class="d-flex justify-content-between align-items-center mb-2 flex-wrap gap-2">
+        <h4 class="mb-0"><i class="bi bi-table"></i> MAC table — {{ asset.name or asset.ip }}
+            <span class="badge bg-secondary align-middle">{{ asset.os_family }}</span>
+            {% if asset.role %}<span class="badge bg-dark border border-secondary align-middle">{{ asset.role }}</span>{% endif %}
+        </h4>
+        <div class="d-flex gap-2">
+            <a class="btn btn-sm btn-outline-warning" href="{{ url_for('switches.port_pick', asset_id=asset.id) }}"
+               title="Port detail and port actions"><i class="bi bi-ethernet"></i> Ports</a>
+            <a class="btn btn-sm btn-outline-light" href="{{ url_for('switches.switch_detail', ip=asset.ip) }}"
+               title="NetSight view of this switch"><i class="bi bi-hdd-network"></i> Switch</a>
+            <a class="btn btn-sm btn-outline-success" href="{{ url_for('switches.locate_host') }}"><i class="bi bi-geo-alt"></i> Locate host</a>
+        </div>
+    </div>
+
+    {% if not view.ok %}
+    <div class="alert alert-secondary" id="fdb-not-contactable"><i class="bi bi-slash-circle"></i>
+        <strong>This switch's MAC table can't be read:</strong> {{ view.reason }}.
+        Fix it on <a href="{{ url_for('switches.asset_edit', asset_id=asset.id) }}">the switch's page</a> or
+        <a href="{{ url_for('switches.credentials_list') }}">Switch credentials</a>.</div>
+    {% elif view.error %}
+    {% with err = view.error %}{% include "switches/_switch_unavailable.html" %}{% endwith %}
+    <div class="text-muted small">Nothing was cached — <a href="{{ url_for('switches.asset_fdb', asset_id=asset.id, refresh=1) }}">retry</a>.</div>
+    {% else %}
+
+    <div class="text-muted small mb-2" id="fdb-summary">
+        <strong id="fdb-total">{{ view.fdb_total if view.fdb_total is not none else view.total }}</strong> MAC address(es) learned
+        {% if view.aging_s %}· FDB aging time <strong id="fdb-aging">{{ view.aging_s }} s</strong>{% endif %}
+        · read in {{ view.elapsed_ms }} ms.
+        A host that has been silent longer than the aging time has dropped out of the table — <em>not listed is not the
+        same as not connected</em>; make it talk (ping it) and refresh.
+    </div>
+    <div class="text-muted small mb-3" id="fdb-topology">
+        {% if view.roles_known %}
+        Port roles from {{ {'netsight': 'NetSight', 'lldp': "the switch's LLDP neighbours", 'cdp': "the switch's CDP neighbours", 'cdp+lldp': "the switch's CDP + LLDP neighbours"}.get(view.topology_source, 'what FlexEdge already knows') }}:
+        <span class="badge bg-success">edge</span> no switch behind the port — the MACs there are hosts plugged into this switch;
+        <span class="badge bg-secondary">uplink</span> a switch behind it (every MAC learned through it);
+        <span class="badge bg-info text-dark">firewall</span> a firewall interface is linked to it.
+        {% else %}
+        <span class="text-warning" id="fdb-roles-unknown"><i class="bi bi-question-circle"></i>
+        Port roles unknown — no neighbour switch is known on any port of this switch{% if view.topology_error %} ({{ view.topology_error }}){% endif %},
+        so hosts can't be told from transit. Every row is shown.</span>
+        Run <a href="{{ url_for('switches.assets_list') }}">Suggest roles</a> or give FlexEdge a NetSight connection.
+        {% endif %}
+    </div>
+
+    <form method="GET" action="{{ url_for('switches.asset_fdb', asset_id=asset.id) }}" class="row g-2 align-items-end mb-2" id="fdb-filters">
+        <div class="col-auto">
+            <label class="form-label small mb-0" for="fdb-f-port">Port</label>
+            <input class="form-control form-control-sm bg-dark text-light border-secondary font-monospace" id="fdb-f-port"
+                   name="port" value="{{ f.port }}" placeholder="{{ 'Gi0/5' if asset.os_family == 'ios' else '5' }}" style="width: 8em" maxlength="40">
+        </div>
+        <div class="col-auto">
+            <label class="form-label small mb-0" for="fdb-f-vlan">VLAN</label>
+            <input class="form-control form-control-sm bg-dark text-light border-secondary" id="fdb-f-vlan"
+                   name="vlan" value="{{ f.vlan }}" placeholder="id or name" style="width: 10em" maxlength="64">
+        </div>
+        <div class="col-auto">
+            <label class="form-label small mb-0" for="fdb-f-q">MAC / vendor / IP / name</label>
+            <input class="form-control form-control-sm bg-dark text-light border-secondary" id="fdb-f-q"
+                   name="q" value="{{ f.q }}" placeholder="aa:bb or a vendor" style="width: 14em" maxlength="64">
+        </div>
+        <div class="col-auto">
+            <button class="btn btn-sm btn-outline-light" type="submit"><i class="bi bi-funnel"></i> Filter</button>
+            {% if f.port or f.vlan or f.q %}
+            <a class="btn btn-sm btn-outline-secondary" href="{{ url_for('switches.asset_fdb', asset_id=asset.id) }}">Clear</a>
+            {% endif %}
+        </div>
+        <div class="col text-muted small">Filters run on the switch's whole table, before the {{ max_rows }}-row display cap.</div>
+    </form>
+
+    {% if view.truncated %}
+    <div class="alert alert-warning py-2 small" id="fdb-truncated"><i class="bi bi-scissors"></i>
+        Showing {{ view.shown }} of {{ view.counts.all }} rows (edge ports first) — narrow with
+        <code>?port=</code>, <code>?vlan=</code> or <code>?q=</code> (the filter fields above).</div>
+    {% endif %}
+
+    {% if view.ports %}
+    <details class="mb-2 small" id="fdb-ports">
+        <summary class="text-muted">Per port: {{ view.ports|length }} port(s) with learned MACs</summary>
+        <div class="d-flex flex-wrap gap-1 mt-2">
+            {% for p in view.ports %}
+            <a class="badge text-decoration-none {{ {'edge': 'bg-success', 'firewall': 'bg-info text-dark'}.get(p.role, 'bg-secondary') }}"
+               href="{{ url_for('switches.asset_fdb', asset_id=asset.id, port=p.port) }}"
+               title="{{ p.role }}{% if p.next %} → {{ p.next.name }}{% endif %}{% if p.lag %} · LAG {{ p.lag|join(', ') }}{% endif %}">{{ p.port }} · {{ p.count }}</a>
+            {% endfor %}
+        </div>
+    </details>
+    {% endif %}
+
+    <div class="d-flex flex-wrap gap-1 align-items-center mb-2" id="fdb-role-filters" data-default="{{ default_filter }}">
+        <button type="button" class="btn btn-sm btn-outline-secondary" data-fdb-filter="all">
+            All <span class="badge bg-secondary ms-1" data-fdb-count="all">{{ view.shown }}</span></button>
+        <button type="button" class="btn btn-sm btn-outline-success" data-fdb-filter="edge"
+                title="Hosts on this switch: ports with no switch behind them">
+            Edge <span class="badge bg-success ms-1" data-fdb-count="edge">0</span></button>
+        <button type="button" class="btn btn-sm btn-outline-info" data-fdb-filter="uplink"
+                title="Transit: uplinks to other switches and firewall-linked ports">
+            Uplink / firewall <span class="badge bg-info text-dark ms-1" data-fdb-count="uplink">0</span></button>
+        {% if view.roles_known and view.rows and not view.counts.edge and not (f.port or f.vlan or f.q) %}
+        <span class="text-muted small ms-2" id="fdb-no-edge"><i class="bi bi-info-circle"></i>
+            No host is plugged directly into this switch — every MAC is learned through an uplink or a
+            firewall port (a core / distribution switch). Click <em>All</em> to list them.</span>
+        {% endif %}
+    </div>
+
+    {# One standalone form for every row's Locate button (`form=` attribute) —
+       rows never nest a form, and the table's own features stay untouched. #}
+    {{ locate_form("fdb-locate-form", "fdb", asset.id) }}
+
+    <div class="table-responsive">
+        <table class="table table-sm table-dark table-hover mb-0 align-middle managed-table" id="fdb-table"
+               data-export-name="mac-table-{{ asset.name or asset.ip }}">
+            <thead><tr>
+                <th data-sort-type="text">Port</th>
+                <th>Role</th>
+                <th>MAC</th>
+                <th>Vendor</th>
+                <th data-sort-type="num">VLAN</th>
+                <th>Type</th>
+                <th data-sort-type="ip">IP</th>
+                <th>Known as</th>
+                <th data-no-sort data-no-export></th>
+            </tr></thead>
+            <tbody>
+            {% for r in view.rows %}
+            {% set k = r.known or {} %}
+            {% set ip = k.ip or ((k.reservations or [{}])[0].ip if k.reservations else '') %}
+            <tr class="fdb-row" data-role="{{ r.role }}">
+                <td data-sort-value="{{ r.port_key }}" data-export-value="{{ r.port }}">
+                    {% if r.port %}<a href="{{ url_for('switches.port_view', asset_id=asset.id, port=r.port) }}"><code>{{ r.port }}</code></a>{% else %}—{% endif %}
+                    {% if r.lag %}<span class="badge bg-dark border border-secondary js-lag" title="LAG {{ r.lag|join(', ') }}">LAG</span>{% endif %}
+                </td>
+                <td data-export-value="{{ r.role }}{% if r.lag %} (LAG {{ r.lag|join(', ') }}){% endif %}{% if r.next %} → {{ r.next.name }}{% endif %}">
+                    {% if r.role == 'edge' %}<span class="badge bg-success">edge</span>
+                    {% elif r.role == 'firewall' %}<span class="badge bg-info text-dark" title="{{ r.firewall }}">firewall</span>
+                    {% else %}<span class="badge bg-secondary">uplink</span>{% endif %}
+                    {% if r.next %}<span class="small text-muted">→ {% if r.next.ip and not r.next.unknown %}<a href="{{ url_for('switches.switch_detail', ip=r.next.ip) }}">{{ r.next.name }}</a>{% else %}{{ r.next.name }}{% endif %}</span>
+                        {% if r.next.unknown %}<span class="badge bg-warning text-dark" title="Advertises switch capabilities and a management address; not in this Domain's switch assets">not in inventory</span>{% endif %}
+                        {% if r.next.recorded %}<span class="badge bg-dark border border-secondary" title="Recorded by the last Suggest roles; not seen in the live neighbour data">recorded</span>{% endif %}
+                    {% endif %}
+                </td>
+                <td><code>{{ r.mac }}</code></td>
+                <td class="small">{{ r.vendor or '—' }}</td>
+                <td data-sort-value="{{ r.vlan_id or 0 }}" data-export-value="{{ r.vlan_id or '' }}{% if r.vlan_name %} ({{ r.vlan_name }}){% endif %}">
+                    {{ r.vlan_id if r.vlan_id else '—' }}{% if r.vlan_name %} <span class="text-muted small">{{ r.vlan_name }}</span>{% endif %}</td>
+                <td class="small">{{ 'static' if r.is_static else 'dynamic' }}</td>
+                <td data-sort-value="{{ ip }}">{% if ip %}<code>{{ ip }}</code>{% else %}<span class="text-muted">—</span>{% endif %}</td>
+                <td class="small" data-export-value="{{ k.hostname or '' }}{% for res in k.reservations or [] %}{{ ' · ' if k.hostname or not loop.first }}reservation {{ res.name }} {{ res.ip }}{% endfor %}">
+                    {% if k.hostname %}<span title="Last engine scan">{{ k.hostname }}</span>{% endif %}
+                    {% if k.scan_id %}<a class="text-muted" href="{{ url_for('scan_history.detail', scan_id=k.scan_id) }}" title="Seen by engine scan #{{ k.scan_id }}"><i class="bi bi-radar"></i></a>{% endif %}
+                    {% for res in k.reservations or [] %}
+                    <a class="badge bg-info text-dark text-decoration-none" href="{{ url_for('dhcp.scope_detail', scope_id=res.scope_id) }}"
+                       title="DHCP reservation on {{ res.scope }}"><i class="bi bi-pin-angle"></i> {{ res.name }} {{ res.ip }}</a>
+                    {% endfor %}
+                    {% if not k.hostname and not k.reservations and not k.scan_id %}<span class="text-muted">—</span>{% endif %}
+                </td>
+                <td class="text-end text-nowrap">{{ locate_button("fdb-locate-form", r.mac, ip) }}</td>
+            </tr>
+            {% endfor %}
+            {% if not view.rows %}
+            <tr id="fdb-empty"><td colspan="9" class="text-center text-muted py-3">
+                {% if f.port or f.vlan or f.q %}No MAC matches the filters.{% else %}The switch reports no learned MAC address.{% endif %}</td></tr>
+            {% endif %}
+            </tbody>
+        </table>
+    </div>
+    {% endif %}
+</div>
+
+<script>
+(function () {
+    // Role filter buttons — the standing rule: visibility through FERowFilter.
+    var bar = document.getElementById("fdb-role-filters");
+    var table = document.getElementById("fdb-table");
+    if (!bar || !table) return;
+    var rows = Array.prototype.slice.call(table.querySelectorAll("tbody tr.fdb-row"));
+    function inGroup(role, key) {
+        if (key === "all") return true;
+        if (key === "edge") return role === "edge";
+        return role !== "edge";
+    }
+    ["edge", "uplink"].forEach(function (key) {
+        var n = rows.filter(function (r) { return inGroup(r.dataset.role, key); }).length;
+        var el = bar.querySelector('[data-fdb-count="' + key + '"]');
+        if (el) el.textContent = String(n);
+    });
+    function apply(key) {
+        rows.forEach(function (r) {
+            var ok = inGroup(r.dataset.role, key);
+            if (window.FERowFilter) { FERowFilter.set(r, "fdbRole", ok); } else { r.style.display = ok ? "" : "none"; }
+        });
+        Array.prototype.forEach.call(bar.querySelectorAll("[data-fdb-filter]"), function (b) {
+            b.classList.toggle("active", b.dataset.fdbFilter === key);
+        });
+    }
+    bar.addEventListener("click", function (ev) {
+        var b = ev.target.closest("[data-fdb-filter]");
+        if (b) apply(b.dataset.fdbFilter);
+    });
+    apply(bar.dataset.default || "all");
+})();
+</script>
+{% endblock %}

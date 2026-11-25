@@ -15,6 +15,12 @@
     <div class="d-flex justify-content-between align-items-center mb-1 flex-wrap gap-2">
         <h4 class="mb-0"><i class="bi bi-geo-alt"></i> Locate host on switch port</h4>
         <div class="d-flex gap-2">
+            {% if back %}
+            <a href="{{ back.url }}" class="btn btn-sm btn-outline-secondary" id="locate-back"
+               title="Return to the page this Locate was started from">
+                <i class="bi bi-arrow-left"></i> {{ back.label }}
+            </a>
+            {% endif %}
             <a href="{{ url_for('switches.assets_list') }}" class="btn btn-sm btn-outline-warning"
                title="Switch inventory + SSH credentials the locate job uses.">
                 <i class="bi bi-hdd-rack"></i> Switch assets
@@ -52,6 +58,7 @@
     {% if domain and not job %}
     <form method="POST" action="{{ url_for('switches.locate_host_start') }}" class="card bg-dark border-secondary mb-3">
         <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        {% if back %}<input type="hidden" name="back" value="{{ back.kind }}"><input type="hidden" name="back_id" value="{{ back.id }}">{% endif %}
         <div class="card-body row g-2 align-items-end">
             <div class="col-md-4">
                 <label class="form-label" for="locate-mac">MAC address</label>
@@ -117,6 +124,7 @@
                 <input type="hidden" name="mac" value="{{ report.mac }}">
                 <input type="hidden" name="ip" value="{{ report.ip }}">
                 {% if report.scan_record_id %}<input type="hidden" name="scan_record_id" value="{{ report.scan_record_id }}">{% endif %}
+                {% if back %}<input type="hidden" name="back" value="{{ back.kind }}"><input type="hidden" name="back_id" value="{{ back.id }}">{% endif %}
                 <button class="btn btn-sm btn-outline-secondary" title="Locate again (cached FDB answers younger than the Live TTL are reused)">
                     <i class="bi bi-geo-alt"></i> Locate again</button>
                 <button class="btn btn-sm btn-outline-info" name="refresh" value="1" id="locate-refresh-btn"

@@ -11,6 +11,17 @@
   </ol>
 </nav>
 
+{# Flash messages (plain {{ msg }} — audit C8). The page used to render
+   none, so a flash raised for it surfaced on whatever page came next. #}
+{% with messages = get_flashed_messages(with_categories=true) %}
+{% for category, msg in messages %}
+<div class="alert alert-{{ category }} alert-dismissible fade show" role="alert">
+  {{ msg }}
+  <button type="button" class="btn-close" data-bs-dismiss="alert"></button>
+</div>
+{% endfor %}
+{% endwith %}
+
 {% if deploy_running %}
 {# H7 (audit fix-up, 2026-05-09) — DHCP deploy watcher card. #}
 <div class="card mb-3 border-primary" id="deploy-watcher"
@@ -90,7 +101,18 @@
     </span>
     {% endif %}
   </h2>
-  <div>
+  <div class="d-flex align-items-center flex-wrap gap-2">
+    {% if locate and locate.ready %}
+    <form method="POST" action="{{ url_for('switches.locate_host_start') }}" class="d-flex gap-1"
+          id="scope-locate-search" title="Find the switch port a host is plugged into. An IP is turned into a MAC from this scope's reservations, the last lease view or the Domain's engine scans — the firewall is not asked.">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+      <input type="hidden" name="back" value="scope">
+      <input type="hidden" name="back_id" value="{{ scope.id }}">
+      <input type="text" name="query" class="form-control form-control-sm font-monospace" style="width: 13em"
+             placeholder="MAC or IP" aria-label="Locate host — MAC or IP" maxlength="64" required>
+      <button class="btn btn-sm btn-outline-success text-nowrap" type="submit"><i class="bi bi-geo-alt"></i> Locate host</button>
+    </form>
+    {% endif %}
     {% if scope.enabled_in_flexedge %}
       <span class="badge bg-success align-middle me-2">Enabled</span>
       <form method="post" action="{{ url_for('dhcp.scope_disable', scope_id=scope.id) }}" class="d-inline">
@@ -177,6 +199,14 @@
   {% endif %}
 </div>
 
+{% from "switches/_locate.html" import locate_form, locate_button with context %}
+{% if locate and locate.ready %}
+{{ locate_form("scope-locate-form", "scope", scope.id) }}
+{% elif locate and locate.configured %}
+<div class="text-muted small mb-2" id="locate-hint"><i class="bi bi-geo-alt"></i>
+  Locate host needs a switch FlexEdge may contact — none of this Domain's switch assets can be queried yet
+  (<a href="{{ url_for('switches.assets_list') }}">Switch assets</a>).</div>
+{% endif %}
 <div class="card mb-4">
   <div class="card-header"><h5 class="mb-0">Reservations</h5></div>
   {% if reservations %}
@@ -282,7 +312,10 @@
           <td class="small text-nowrap">
             {{ r.last_synced_at.strftime('%Y-%m-%d %H:%M') if r.last_synced_at else '—' }}
           </td>
-          <td>
+          <td class="text-nowrap">
+            {% if locate and locate.ready and r.mac_address %}
+            {{ locate_button("scope-locate-form", r.mac_address, r.ip_address) }}
+            {% endif %}
             {% if r.status == 'push_failed' %}
             <form method="post" action="{{ url_for('dhcp.reservation_retry_push', reservation_id=r.id) }}"
                   class="d-inline">

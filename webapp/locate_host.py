@@ -198,6 +198,31 @@ def vlan_text(vlan_id, vlan_name) -> str:
     return str(vlan_id or vlan_name or "")
 
 
+def merge_port_hits(hits: list) -> list:
+    """One hit per (switch, port). A MAC learned on the same port in several
+    VLANs (a router, a firewall, a hypervisor on a trunk) is one FDB row per
+    VLAN; without this it counted as several edge ports — "ambiguous" with
+    the same port repeated — and phase 2 read that port once per VLAN. The
+    first row's VLAN stays the hit's VLAN; every VLAN is listed in `vlans`."""
+    out, by_key = [], {}
+    for h in hits or []:
+        key = (h["switch_ip"], canon_port(h["port"]))
+        first = by_key.get(key)
+        v = {"vlan_id": h.get("vlan_id"), "vlan_name": h.get("vlan_name") or ""}
+        if first is None:
+            h["vlans"] = [v]
+            by_key[key] = h
+            out.append(h)
+        elif v not in first["vlans"]:
+            first["vlans"].append(v)
+    return out
+
+
+def vlans_suffix(hit: Optional[dict]) -> str:
+    n = len((hit or {}).get("vlans") or [])
+    return f"; on {n} VLANs" if n > 1 else ""
+
+
 def _utcnow():
     return datetime.now(timezone.utc)
 
@@ -240,6 +265,75 @@ def firewall_context(domain_id: int, mac: str) -> dict:
     except Exception as exc:  # noqa: BLE001
         log.debug("locate_host: scan host lookup failed: %s", exc)
     return ctx
+
+
+# ── Entry points from other pages (DHCP scope / leases, MAC table) ───────
+
+def locate_availability(domain_id: int) -> dict:
+    """Whether Locate can run at all in the Domain — what the pages that
+    offer a Locate button ask before rendering one. ``{"ready": bool —
+    at least one switch may be contacted (`switch_targets`), "configured":
+    bool — the Domain has active switch assets at all}``."""
+    targets, _skipped, assets = so.switch_targets(domain_id)
+    return {"ready": bool(targets), "configured": bool(assets)}
+
+
+def _cached_lease_mac(scope, ip: str) -> str:
+    """The MAC the leases viewer last read for `ip` on `scope` — from the
+    `dhcp.leases` cache only (never an SSH read). Active leases win, then
+    the most recent one."""
+    from shared.smc_cache import peek_cached
+    from webapp.models import DhcpEngineCredential
+
+    best = None
+    creds = DhcpEngineCredential.query.filter_by(domain_id=scope.domain_id,
+                                                 engine_name=scope.engine_name).all()
+    for cred in creds:
+        cv = peek_cached("dhcp.leases", (cred.domain_id, cred.engine_name, cred.node_index))
+        for lease in (cv.data if cv is not None else None) or []:
+            if getattr(lease, "ip", None) != ip or not normalise_mac(getattr(lease, "mac", "")):
+                continue
+            rank = (getattr(lease, "binding_state", "") == "active",
+                    getattr(lease, "ends", None) or getattr(lease, "starts", None) or datetime.min)
+            try:
+                if best is None or rank > best[0]:
+                    best = (rank, lease.mac)
+            except TypeError:                   # naive vs aware datetimes — keep the first
+                best = best or (rank, lease.mac)
+    return normalise_mac(best[1]) if best else ""
+
+
+def mac_for_ip(domain_id: int, ip: str, *, scope=None) -> tuple:
+    """`(mac, source)` FlexEdge already knows for `ip` in the Domain, with
+    no device round-trip — `("", "")` when none. Looked up, in order: the
+    scope's reservations, the scope's cached lease view, any reservation of
+    the Domain, the most recent engine-scan host of the Domain."""
+    from webapp.models import DhcpReservation, DhcpScope, EngineScanHost, EngineScanRecord
+
+    if scope is not None and scope.domain_id == domain_id:
+        res = DhcpReservation.query.filter_by(scope_id=scope.id, ip_address=ip).first()
+        if res is not None and normalise_mac(res.mac_address):
+            return normalise_mac(res.mac_address), "reservation"
+        try:
+            mac = _cached_lease_mac(scope, ip)
+        except Exception as exc:  # noqa: BLE001 — a cache peek never breaks the lookup
+            log.debug("locate_host: lease cache peek failed: %s", exc)
+            mac = ""
+        if mac:
+            return mac, "lease"
+    res = (DhcpReservation.query.join(DhcpScope, DhcpReservation.scope_id == DhcpScope.id)
+           .filter(DhcpScope.domain_id == domain_id, DhcpReservation.ip_address == ip)
+           .order_by(DhcpReservation.id.desc()).first())
+    if res is not None and normalise_mac(res.mac_address):
+        return normalise_mac(res.mac_address), "reservation"
+    rows = (EngineScanHost.query.join(EngineScanRecord, EngineScanHost.scan_id == EngineScanRecord.id)
+            .filter(EngineScanRecord.domain_id == domain_id, EngineScanHost.ip == ip,
+                    EngineScanHost.mac != "")
+            .order_by(EngineScanRecord.started_at.desc(), EngineScanHost.id.desc()).limit(5).all())
+    for row in rows:
+        if normalise_mac(row.mac):
+            return normalise_mac(row.mac), "scan"
+    return "", ""
 
 
 # ── Persistence onto engine_scan_hosts ───────────────────────────────────
@@ -383,7 +477,7 @@ class _Ctx:
                 self.cache_ages.append(float(meta.get("age_s") or 0))
             else:
                 self.fdb_live += 1
-            out[ip] = [self.hit(ip, r) for r in rows]
+            out[ip] = merge_port_hits([self.hit(ip, r) for r in rows])
             where = ", ".join(f"port {h['port']} vlan {h['vlan_id'] or '-'}" for h in out[ip])
             self.log(f"{self.name(ip)} ({ip}): {where or 'not in FDB'}"
                      f"{' [cached]' if meta.get('cached') else ''}")
@@ -772,8 +866,9 @@ def _single_note(report: dict) -> str:
     if report.get("self_switch"):
         return f"the MAC of switch {report['self_switch']['name']} itself"
     if report["edge"]:
-        return f"located by {report['strategy']}" + (f"; {report['edge']['note']}"
-                                                     if report["edge"].get("note") else "")
+        return (f"located by {report['strategy']}" + (f"; {report['edge']['note']}"
+                                                      if report["edge"].get("note") else "")
+                + vlans_suffix(report["edge"]))
     if report["edge_ambiguous"]:
         return "ambiguous: " + ", ".join(f"{h['switch_name']} {h['port']}" for h in report["edges"][:4])
     if report["behind"]:
@@ -785,10 +880,14 @@ def _single_note(report: dict) -> str:
 
 
 def start_locate(*, domain, mac: str, ip: str = "", user_email: str,
-                 scan_record_id: Optional[int] = None, refresh: bool = False) -> str:
+                 scan_record_id: Optional[int] = None, refresh: bool = False,
+                 back: Optional[dict] = None) -> str:
     """Spawn the locate job for `domain`. Returns the job id. Raises
     ValueError for a MAC that does not normalise. `refresh=True` ignores
-    cached FDB answers and topology and re-asks the switches."""
+    cached FDB answers and topology and re-asks the switches. `back` —
+    `{"kind": "scope"|"leases"|"fdb", "id": int}`, already validated by the
+    caller — is kept with the job so the result page can offer a way back
+    to where the Locate was started (re-validated when rendered)."""
     mac_n = normalise_mac(mac)
     if not mac_n:
         raise ValueError(f"not a MAC address: {mac!r}")
@@ -799,7 +898,8 @@ def start_locate(*, domain, mac: str, ip: str = "", user_email: str,
         feature=AUDIT_FEATURE, user_email=user_email, total=1,
         extra={"domain_id": domain_id, "domain_label": label, "mac": mac_n, "ip": ip,
                "scan_record_id": scan_record_id, "kind": "single", "phase": 1,
-               "phase_label": "walk", "refresh": bool(refresh)})
+               "phase_label": "walk", "refresh": bool(refresh),
+               "back": dict(back) if back else None})
     app = current_app._get_current_object()
 
     def _runner(_job_id: str) -> None:
@@ -896,7 +996,8 @@ def _run_bulk(ctx: _Ctx, scan_record_id: int, started: float) -> dict:
                 for hh in so.fdb_hits([row], row["mac"]):
                     hits_by_mac[row["mac"]].append(ctx.hit(ip, hh))
     edges_by_mac = {}
-    for mac, hs in hits_by_mac.items():
+    for mac in list(hits_by_mac):
+        hits_by_mac[mac] = hs = merge_port_hits(hits_by_mac[mac])
         for h in hs:
             ctx.classify_topology(h)
         edges_by_mac[mac] = [h for h in hs if h["role"] == "edge"]
@@ -951,7 +1052,8 @@ def _run_bulk(ctx: _Ctx, scan_record_id: int, started: float) -> dict:
         edge = es[0] if len(es) == 1 else None
         if edge is not None:
             counts["resolved"] += 1
-            note = "located by Locate all" + (" (cached FDB)" if snaps and ctx.fdb_live == 0 else "")
+            note = ("located by Locate all" + (" (cached FDB)" if snaps and ctx.fdb_live == 0 else "")
+                    + vlans_suffix(edge))
         elif es:
             counts["ambiguous"] += 1
             note = "ambiguous: " + ", ".join(f"{h['switch_name']} {h['port']}" for h in es[:4])

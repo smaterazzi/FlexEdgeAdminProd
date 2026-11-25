@@ -1023,8 +1023,11 @@ INVALID_MARKERS = ("Invalid input", "% Invalid", "%% Invalid", "command not foun
 
 # EXOS prompt: optional "* " (unsaved config) and/or a parenthesised status
 # such as "(Software Upgrade Required) " or "(pending-AAA) ", then
-# "SysName.N" where N counts commands, then "#" (admin) or ">" (user).
-_PROMPT_RE = re.compile(r"^\s*(?:\*\s*)?(?:\([^)]*\)\s*)?\*?\s*[\w.\-]+(\.\d+)?\s*[#>]\s*$")
+# "SysName.N" where N counts commands, then "#" (admin) or ">" (user). A
+# stack prefixes the slot it runs on: "Slot-2 SysName.N >" (Switch Engine 32
+# stack, lab 2026-11-25) — without it every multi-command session on a stack
+# was split on the bare stdin echo and came back with empty outputs.
+_PROMPT_RE = re.compile(r"^\s*(?:\*\s*)?(?:\([^)]*\)\s*)?\*?\s*(?:Slot-\d+\s+)?[\w.\-]+(\.\d+)?\s*[#>]\s*$")
 # Same prompt followed by a space, used to recognise "prompt > command" echoes.
 _PROMPT_PREFIX_RE = _PROMPT_RE
 # IOS prompt: "hostname>" (user EXEC) or "hostname#" (privileged); no command

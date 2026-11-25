@@ -37,6 +37,16 @@
   </ol>
 </nav>
 
+{# Flash messages (plain {{ msg }} — audit C8). #}
+{% with messages = get_flashed_messages(with_categories=true) %}
+{% for category, msg in messages %}
+<div class="alert alert-{{ category }} alert-dismissible fade show" role="alert">
+  {{ msg }}
+  <button type="button" class="btn-close" data-bs-dismiss="alert"></button>
+</div>
+{% endfor %}
+{% endwith %}
+
 <div class="d-flex justify-content-between align-items-center mb-3">
   <h2 class="mb-0"><i class="bi bi-clipboard-data"></i>
     Active leases <small class="text-muted">on <code>{{ scope.subnet_cidr }}</code></small>
@@ -228,6 +238,17 @@
   {% endfor %}
 </div>
 
+{% from "switches/_locate.html" import locate_form, locate_button with context %}
+{% set can_locate = locate and locate.ready %}
+{% if leases and can_locate %}
+{# Standalone, OUTSIDE the "Add to reservations" form below: the per-row
+   Locate buttons point at it with form="leases-locate-form". #}
+{{ locate_form("leases-locate-form", "leases", scope.id) }}
+{% elif leases and locate and locate.configured %}
+<div class="text-muted small mb-2" id="locate-hint"><i class="bi bi-geo-alt"></i>
+  Locate host needs a switch FlexEdge may contact — none of this Domain's switch assets can be queried yet
+  (<a href="{{ url_for('switches.assets_list') }}">Switch assets</a>).</div>
+{% endif %}
 {% if leases %}
 <form method="POST" action="{{ url_for('dhcp.scope_leases_reserve', scope_id=scope.id) }}"
       id="leases-form" onsubmit="return confirmLeaseReserve()">
@@ -328,6 +349,7 @@
           {% if scan_report %}
           <th class="sortable" data-sort-key="discovery" data-sort-type="text">Discovery   <span class="sort-indicator"></span></th>
           {% endif %}
+          {% if can_locate %}<th data-no-sort data-no-export></th>{% endif %}
         </tr>
       </thead>
       <tbody>
@@ -439,6 +461,9 @@
           {% if scan_report %}
           <td class="small">{{ scan_badge(l.scan_state, l.scan_icmp, l.scan_arp) }}</td>
           {% endif %}
+          {% if can_locate %}
+          <td class="text-end text-nowrap">{% if l.mac %}{{ locate_button("leases-locate-form", l.mac, l.ip) }}{% endif %}</td>
+          {% endif %}
         </tr>
         {% endfor %}
       </tbody>
@@ -470,6 +495,7 @@
           <th>Vendor</th>
           <th>Discovery</th>
           <th>Reservation</th>
+          {% if can_locate %}<th data-no-sort data-no-export></th>{% endif %}
         </tr>
       </thead>
       <tbody>
@@ -499,6 +525,9 @@
               <span class="text-muted">none</span>
             {% endif %}
           </td>
+          {% if can_locate %}
+          <td class="text-end text-nowrap">{% if r.mac %}{{ locate_button("leases-locate-form", r.mac, r.ip) }}{% endif %}</td>
+          {% endif %}
         </tr>
         {% endfor %}
       </tbody>

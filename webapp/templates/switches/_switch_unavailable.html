@@ -1,0 +1,26 @@
+{# Operator-readable alert for a SwitchUnavailable (an SSH read of a switch).
+   Same look as _unavailable.html. Expects `err` = {kind, reason, stage}. #}
+{% if err %}
+  {% if err.kind == 'refused' %}
+  <div class="alert alert-warning" id="switch-unavailable">
+    <i class="bi bi-signpost-split"></i>
+    <strong>The switch can't be reached from here.</strong> {{ err.reason }}
+  </div>
+  {% elif err.kind == 'timeout' %}
+  <div class="alert alert-warning" id="switch-unavailable">
+    <i class="bi bi-hourglass-split"></i>
+    <strong>The switch did not answer in time.</strong> {{ err.reason }}
+  </div>
+  {% elif err.stage == 'auth' %}
+  <div class="alert alert-danger" id="switch-unavailable">
+    <i class="bi bi-key"></i>
+    <strong>Login to the switch failed.</strong> {{ err.reason }}
+    — check the switch's credential on <a href="{{ url_for('switches.credentials_list') }}">Switch credentials</a>.
+  </div>
+  {% else %}
+  <div class="alert alert-danger" id="switch-unavailable">
+    <i class="bi bi-x-octagon"></i>
+    <strong>Reading the switch failed{% if err.stage %} ({{ err.stage }}){% endif %}.</strong> {{ err.reason }}
+  </div>
+  {% endif %}
+{% endif %}

@@ -6,6 +6,36 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [2.2.0-dev] - 2026-04-29 → 2026-07-22
 
+### Security — DHCP scope pages now respect the active Domain (2026-11-25)
+
+- A DHCP scope or reservation that belongs to another Domain now reads as "not found". Before, a user with access to one Domain could open another Domain's scope page (and its leases / reservation forms) by id. With no active Domain selected nothing is shown. Rows from before the multi-Domain change that carry no Domain are visible to a Super Admin only; a Super Admin re-running scope discovery on that firewall assigns them to the active Domain.
+- Scope discovery always writes for the active Domain and never takes over a scope that belongs to another Domain; such a scope is skipped and reported. The Scopes list now shows the result messages of Discover (it showed none before).
+
+### DHCP — Locate host from the scope and leases pages (2026-11-25)
+
+- **Per-row Locate** on the DHCP scope detail (reservations) and on the leases viewer (the lease table and the "Discovered hosts (no DHCP lease)" card) for every row with a MAC: it starts Locate host for that MAC and IP and lands on the Locate result page, which now offers **Back to scope** / **Back to leases**. The button never submits the "Add to reservations" form around the lease table.
+- **Locate host** search box in the scope header: a MAC goes straight to Locate; an IP is turned into a MAC FlexEdge already knows — the scope's reservations, the last lease view, the Domain's reservations and engine scans — without asking the firewall. When no MAC is known for the IP, the page says so.
+- Shown only to Domain Admins and higher (the users who may run Locate), and only when at least one switch of the Domain can be contacted; when switch assets exist but none can be contacted, one quiet line points to Switch assets.
+- The scope detail and leases pages now show their flash messages (they used to appear on the next page instead).
+
+### Switches — MAC table (FDB) of a switch (2026-11-25)
+
+A new page per switch asset, **MAC table** (`/switches/assets/<id>/fdb`, Domain Admin or higher): the hosts learned on the ports of that switch, read from the switch over SSH through the switch platform layer — so it works for every switch with a driver (Extreme EXOS / Switch Engine; Cisco classic IOS, still unverified on hardware).
+
+- **One row per learned MAC:** port (links to the port page), MAC, NIC vendor, VLAN id + name, static / dynamic, and what FlexEdge already knows about the MAC in this Domain — IP and hostname from the most recent engine scan, DHCP reservations (with a link to the scope). Nothing extra is asked of any device for that.
+- **Hosts vs transit:** each port is classified **edge** (no switch behind it), **uplink** (a switch behind it, named — or *not in inventory*) or **firewall** (a VLAN-check link), with a **LAG** badge when membership is known — from the topology FlexEdge already has for that switch (NetSight, or the switch's own LLDP / CDP neighbours, both cached), loaded for that one switch only. The page opens on **Edge** (the hosts on this switch); **Uplink / firewall** and **All** buttons show the rest, with live counts. When no neighbour switch is known the page says the roles are unknown and shows everything.
+- **Fresh vs cached:** the table is the same short-lived (*Live*, 5 min) FDB snapshot Locate uses; the page shows its age and a **Refresh from switch** button. The switch's FDB aging time is shown, with the reminder that a silent host ages out — *not listed is not the same as not connected*.
+- **Big switches:** at most 5 000 rows are rendered (edge rows first) with a "showing N of M" notice; **Port**, **VLAN** and **MAC / vendor / IP / name** filters run on the whole table first.
+- Sortable (ports in natural order), searchable, Excel / CSV export; a **Locate** button per row, and the Locate result page now offers **Back to MAC table**.
+- **Reached from** a new button on each Switch assets row (greyed out with the reason when the switch may not be contacted), **MAC table** on the port page, and on the NetSight switch page (or the reason it is unavailable).
+- Errors (unreachable switch, login refused, no route) are shown on the page and never cached. **Audit:** one `switches / fdb.view` row per live read.
+
+### Switch reads — fixes from a re-check against real switches (2026-11-25)
+
+- **Stacked Extreme switches returned empty data.** A stack prefixes its CLI prompt with the slot it runs on (`Slot-2 Name.N >`); the switch CLI runner did not recognise that prompt, so every multi-command session on a stack (neighbours, port detail, PoE, LAGs — and Locate's port detail) came back with empty outputs and no error. Single-command reads (FDB) were unaffected. The prompt is now recognised (also in the remote agent's embedded copy).
+- **IP phones counted as switches.** The topology took every neighbour address NetSight reports on a switch port as a switch link, but Site Engine reports any LLDP device with a management address — IP phones included. Their ports were treated as uplinks: Locate reported the phone (and a PC behind it) as "behind an unmanaged device" instead of on the port, and Suggest roles made the access switch a "distribution" switch with the phone "below" it. Only addresses of known switches (NetSight devices or switch assets) become links now; an unknown switch is still recognised on the port itself.
+- **"Ambiguous" with the same port repeated.** A device seen on one switch port in several VLANs (a router, a firewall, a server on a trunk) has one forwarding-table row per VLAN, and Locate counted each as a separate edge port — "ambiguous: S 23, S 23, S 23, …" — and read that port's detail once per VLAN (up to six SSH sessions on the same port). Hits are now merged per switch port: the host is located on that port, the note says "on N VLANs".
+
 ### Application Portal compatibility — one data root, non-root image, `/health`, `restart.sh` (2026-11-18)
 
 FlexEdgeAdmin now meets the Application Portal contract (spec v1.3.0, target Portal + Coolify): `portal doctor` reports **compliant** on the release folder, with only the optional structured-logging item skipped.

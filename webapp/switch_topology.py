@@ -6,9 +6,10 @@ port)` the switch behind that port, if any. Built per switch, in order of
 preference:
 
   1. **NetSight** (`netsight_objects.netsight_ports`, Quick-cached, no SSH):
-     `portNeighborAddress` / `portNeighborPortName` per port. Site Engine
-     reports managed neighbours only, by management IP; ports are named
-     `slot:port` (`1:24`) even on a standalone switch.
+     `portNeighborAddress` / `portNeighborPortName` per port, by management
+     IP. Site Engine fills it for ANY LLDP neighbour with a management
+     address (IP phones too), so only addresses of known switches become
+     links; ports are named `slot:port` (`1:24`) even on a standalone switch.
   2. **The switch itself over SSH** (`switch_objects.switch_neighbors`,
      Quick-cached) for assets NetSight does not cover — vendor-neutral:
      the driver's `neighbors()` (LLDP and/or CDP; each neighbour says which,
@@ -70,7 +71,6 @@ record is stale and the port stays an edge). A hint never adds a link by
 itself, so a recabled port cannot be kept alive by an old record.
 """
 
-import ipaddress
 import logging
 import re
 import threading
@@ -110,14 +110,6 @@ def _port_sort_key(port: str):
     prefix = re.match(r"^[A-Za-z\-]*", s).group(0)
     parts = re.split(r"[:/]", s[len(prefix):])
     return tuple(int(p) if p.isdigit() else 0 for p in parts) + (prefix,)
-
-
-def _is_ip(value) -> bool:
-    try:
-        ipaddress.ip_address(str(value or "").strip())
-        return True
-    except ValueError:
-        return False
 
 
 def model_label(asset: dict) -> str:
@@ -271,8 +263,14 @@ def _lag_from_netsight(ports: list) -> dict:
 
 def links_from_netsight(sw_ip: str, payload: dict, identity: Identity) -> tuple:
     """`([(port, neighbour_ip, neighbour_port)], lag_map)` from a
-    `netsight_ports` payload. A neighbour address that is not a known
-    switch is kept as-is (Site Engine only reports devices it manages)."""
+    `netsight_ports` payload. Only neighbours that resolve to a known switch
+    (a NetSight device or a switch asset) become links: Site Engine fills
+    `portNeighborAddress` from LLDP for ANY device that advertises a
+    management address — an IP phone on an access port showed up there on
+    the lab (2026-11-25) and made the port an "uplink", so the phone (and
+    the PC behind it) were reported "behind" it and its switch got the role
+    distribution. A real switch missing from the inventory is still caught
+    on the edge by the port's own neighbours (`is_switch` tie-breaker)."""
     links = []
     ports = (payload or {}).get("ports") or []
     for p in ports:
@@ -280,7 +278,7 @@ def links_from_netsight(sw_ip: str, payload: dict, identity: Identity) -> tuple:
         nb = str((p or {}).get("portNeighborAddress") or "").strip()
         if not port or not nb:
             continue
-        ip = identity.resolve(ip=nb) or (nb if _is_ip(nb) else None)
+        ip = identity.resolve(ip=nb)
         if ip and ip != sw_ip:
             links.append((port, ip, str(p.get("portNeighborPortName") or "")))
     return links, _lag_from_netsight(ports)

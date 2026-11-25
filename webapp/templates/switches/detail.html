@@ -26,6 +26,20 @@
     {% endfor %}
     {% endwith %}
 
+    {% if fdb_nav %}
+    <div class="d-flex align-items-center gap-2 mb-3 small" id="fdb-nav">
+        {% if fdb_nav.ok %}
+        <a class="btn btn-sm btn-outline-info" href="{{ url_for('switches.asset_fdb', asset_id=fdb_nav.asset_id) }}"
+           id="fdb-nav-link"><i class="bi bi-table"></i> MAC table</a>
+        <span class="text-muted">the hosts learned on this switch's ports, read from the switch over SSH</span>
+        {% else %}
+        <span class="btn btn-sm btn-outline-secondary disabled" tabindex="-1"><i class="bi bi-table"></i> MAC table</span>
+        <span class="text-muted" id="fdb-nav-reason">unavailable — {{ fdb_nav.reason }}
+            (<a href="{{ url_for('switches.assets_list') }}">Switch assets</a>)</span>
+        {% endif %}
+    </div>
+    {% endif %}
+
     {# ── Header card ─────────────────────────────────────────────── #}
     {% with err = device_error %}{% include "switches/_unavailable.html" %}{% endwith %}
     {% if device %}

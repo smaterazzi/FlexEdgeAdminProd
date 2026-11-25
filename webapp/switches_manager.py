@@ -129,12 +129,14 @@ def switch_detail(ip):
             row["untagged_decoded"] = portlist_from_hex(row.get("dot1qVlanStaticUntaggedPorts") or "")
             vlans.append(row)
 
+    from webapp.switch_fdb_view import nav_for_ip
     return render_template("switches/detail.html",
                            ip=ip, device=device, device_error=device_error,
                            sys_name=(ports_payload or {}).get("sysName") if ports_payload else None,
                            ports=ports, ports_error=ports_error,
                            vlans=vlans, vlans_error=vlans_error,
-                           cache_meta=cache_meta, domain=domain)
+                           cache_meta=cache_meta, domain=domain,
+                           fdb_nav=nav_for_ip(domain.id, ip))
 
 
 # ── VLAN consistency check (NS2) ─────────────────────────────────────────
@@ -452,9 +454,13 @@ def assets_list():
         elif discovery_job["state"] == "failed":
             flash(f"Discovery failed: {discovery_job.get('error')}", "danger")
             discovery_job = None
+    from webapp.switch_objects import switch_targets
+    fdb_ready, fdb_skipped, _assets = switch_targets(domain.id)
     return render_template("switches/assets.html", domain=domain, rows=rows, pending=pending,
                            default_cred=default_cred, discovery_job=discovery_job,
-                           discovery_job_id=job_id, discovery_report=discovery_report)
+                           discovery_job_id=job_id, discovery_report=discovery_report,
+                           fdb_ready=set(fdb_ready),
+                           fdb_skipped={s["ip"]: s["reason"] for s in fdb_skipped})
 
 
 # ── Discovery from seeds (switch platform layer) ─────────────────────────
@@ -1110,6 +1116,45 @@ def credential_make_default(cred_id):
 
 
 # ── Locate host on switch port (Locate-host workstream D) ────────────────
+#
+# Locate can be started from other pages (DHCP scope / leases, the MAC
+# table). They pass `back` (scope | leases | fdb) + `back_id`; the pair is
+# validated against the active Domain and turned into a URL with url_for
+# here — a URL is never taken from the request, so it cannot redirect
+# anywhere else.
+
+BACK_KINDS = ("scope", "leases", "fdb")
+
+
+def _parse_back(kind, raw_id, domain):
+    """`{"kind", "id"}` for a valid back context in `domain`, else None (a
+    scope / asset of another Domain, or anything malformed, is ignored)."""
+    from shared.db import db
+    from webapp.models import DhcpScope, SwitchAsset
+
+    kind = (kind or "").strip()
+    raw_id = str(raw_id or "").strip()
+    if domain is None or kind not in BACK_KINDS or not raw_id.isdigit():
+        return None
+    model = SwitchAsset if kind == "fdb" else DhcpScope
+    row = db.session.get(model, int(raw_id))
+    if row is None or row.domain_id != domain.id:
+        return None
+    return {"kind": kind, "id": row.id}
+
+
+def _back_view(back, domain):
+    """`{"url", "label", "kind", "id"}` for the result page's back link
+    (re-validated: the Domain may have been switched since the start)."""
+    back = _parse_back((back or {}).get("kind"), (back or {}).get("id"), domain) if back else None
+    if back is None:
+        return None
+    if back["kind"] == "scope":
+        return dict(back, url=url_for("dhcp.scope_detail", scope_id=back["id"]), label="Back to scope")
+    if back["kind"] == "leases":
+        return dict(back, url=url_for("dhcp.scope_leases", scope_id=back["id"]), label="Back to leases")
+    return dict(back, url=url_for("switches.asset_fdb", asset_id=back["id"]), label="Back to MAC table")
+
 
 @switches_bp.route("/locate")
 @domain_admin_required
@@ -1123,6 +1168,7 @@ def locate_host():
     if domain is None:
         return render_template("switches/locate.html", domain=None, job=None, report=None,
                                form={"mac": "", "ip": ""}, assets_ready=0, assets_total=0,
+                               back=None,
                                unavailable={"kind": "no_domain",
                                             "reason": "No Domain selected — pick a profile first."})
 
@@ -1142,8 +1188,12 @@ def locate_host():
             report = lh.consume_report(job_id, user_email=_user_email())
         elif job["state"] == "failed":
             flash(f"Locate failed: {job.get('error')}", "danger")
+            b = job.get("back") or {}
             return redirect(url_for("switches.locate_host", mac=job.get("mac", ""),
-                                    ip=job.get("ip", "")))
+                                    ip=job.get("ip", ""), back=b.get("kind"), back_id=b.get("id")))
+        back = _back_view(job.get("back"), domain)
+    else:
+        back = _back_view({"kind": request.args.get("back"), "id": request.args.get("back_id")}, domain)
 
     from webapp.switch_objects import switch_targets
     targets, _skipped, assets = switch_targets(domain.id)
@@ -1153,7 +1203,34 @@ def locate_host():
             "refresh": _refresh_requested()}
     return render_template("switches/locate.html", domain=domain, job=job, report=report,
                            form=form, assets_ready=len(targets), assets_total=len(assets),
-                           cores=cores, unavailable=None)
+                           cores=cores, unavailable=None, back=back)
+
+
+def _resolve_locate_query(domain, query: str, back):
+    """The header search box of the DHCP scope page: a MAC goes straight to
+    Locate; an IPv4 is turned into a MAC FlexEdge already knows (the scope's
+    reservations, its cached lease view, the Domain's reservations and
+    engine scans) — never by asking the firewall. Returns `(mac, ip, error)`."""
+    from shared.db import db
+    from shared.switch_drivers import normalise_mac
+    from webapp import locate_host as lh
+    from webapp.models import DhcpScope
+
+    q = (query or "").strip()
+    if normalise_mac(q):
+        return q, "", None
+    if not _is_ipv4(q):
+        return "", "", f"{q!r} is neither a MAC address nor an IPv4 address."
+    ip = str(ipaddress.ip_address(q))
+    scope = None
+    if back and back["kind"] in ("scope", "leases"):
+        scope = db.session.get(DhcpScope, back["id"])
+    mac, _source = lh.mac_for_ip(domain.id, ip, scope=scope)
+    if not mac:
+        return "", ip, (f"No MAC address is known for {ip} — it is not in this scope's reservations, "
+                        "the last lease view or the Domain's engine scans. Open the leases (or scan "
+                        "the subnet) first, or enter the MAC.")
+    return mac, ip, None
 
 
 @switches_bp.route("/locate", methods=["POST"])
@@ -1164,8 +1241,16 @@ def locate_host_start():
     domain = _current_domain()
     if domain is None:
         return redirect(url_for("switches.locate_host"))
+    back = _parse_back(request.form.get("back"), request.form.get("back_id"), domain)
     mac = (request.form.get("mac") or "").strip()
     ip = (request.form.get("ip") or "").strip()
+    query = (request.form.get("query") or "").strip()
+    if not mac and query:
+        mac, ip, error = _resolve_locate_query(domain, query, back)
+        if error:
+            flash(error, "warning")
+            bv = _back_view(back, domain)
+            return redirect(bv["url"] if bv else url_for("switches.locate_host", ip=ip))
     if ip and not _is_ipv4(ip):
         flash(f"{ip!r} is not an IPv4 address.", "danger")
         return redirect(url_for("switches.locate_host", mac=mac))
@@ -1180,10 +1265,11 @@ def locate_host_start():
     try:
         job_id = lh.start_locate(domain=domain, mac=mac, ip=ip, user_email=_user_email(),
                                  scan_record_id=scan_record_id,
-                                 refresh=request.form.get("refresh") == "1")
+                                 refresh=request.form.get("refresh") == "1", back=back)
     except ValueError as exc:
         flash(str(exc), "danger")
-        return redirect(url_for("switches.locate_host", mac=mac, ip=ip))
+        return redirect(url_for("switches.locate_host", mac=mac, ip=ip,
+                                back=(back or {}).get("kind"), back_id=(back or {}).get("id")))
     return redirect(url_for("switches.locate_host", job=job_id))
 
 
@@ -1222,6 +1308,31 @@ def locate_host_job(job_id):
                     "total": status["total"], "log_tail": status["log_tail"],
                     "phase": status.get("phase"), "phase_label": status.get("phase_label") or "",
                     "kind": status.get("kind") or "single", "error": status["error"]})
+
+
+# ── MAC table (FDB) of one switch asset ──────────────────────────────────
+
+@switches_bp.route("/assets/<int:asset_id>/fdb")
+@domain_admin_required
+def asset_fdb(asset_id):
+    """The hosts learned on the ports of one switch (its FDB, Live-cached),
+    each port classified edge / uplink / firewall from the topology that is
+    already available, each MAC enriched with what FlexEdge knows about it
+    in this Domain (webapp/switch_fdb_view.py). `?refresh=1` re-reads the
+    switch; `?port=` / `?vlan=` / `?q=` filter before the row cap."""
+    from webapp import switch_fdb_view as fv
+
+    domain = _current_domain()
+    if domain is None:
+        return _no_domain_redirect()
+    asset = _asset_for_domain(asset_id)
+    if asset is None:
+        flash("Switch not found.", "secondary")
+        return redirect(url_for(_ASSET_LIST))
+    filters = {k: (request.args.get(k) or "").strip()[:64] for k in ("port", "vlan", "q")}
+    view = fv.build(domain, asset, refresh=_refresh_requested(), user_email=_user_email(), **filters)
+    return render_template("switches/fdb.html", domain=domain, asset=asset, view=view,
+                           default_filter=fv.default_filter(view), max_rows=fv.MAX_ROWS)
 
 
 # ── Port actions (2026-11-16 — docs/Switches-PortActions.md) ─────────────

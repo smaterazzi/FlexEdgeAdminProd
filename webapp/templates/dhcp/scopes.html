@@ -5,6 +5,17 @@
 <div class="p-4">
 <h2 class="mb-4"><i class="bi bi-diagram-3"></i> DHCP Scopes</h2>
 
+{# Flash messages (plain {{ msg }} — audit C8). This page rendered none, so
+   the result of "Discover" surfaced on whatever page came next. #}
+{% with messages = get_flashed_messages(with_categories=true) %}
+{% for category, msg in messages %}
+<div class="alert alert-{{ category }} alert-dismissible fade show" role="alert">
+  {{ msg }}
+  <button type="button" class="btn-close" data-bs-dismiss="alert"></button>
+</div>
+{% endfor %}
+{% endwith %}
+
 <div class="card mb-4">
   <div class="card-header">
     <h5 class="mb-0">Discover scopes on an engine</h5>
