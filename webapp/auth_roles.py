@@ -173,6 +173,55 @@ def current_role_for_active_domain() -> Role:
     return g._resolved_role
 
 
+_ROLE_BY_NAME = {"global_admin": Role.GLOBAL_ADMIN, "admin": Role.DOMAIN_ADMIN,
+                 "operator": Role.DOMAIN_OPERATOR}
+
+
+def role_in_domain(user, domain_id) -> Role:
+    """The Role ``user`` holds in Domain ``domain_id`` — from its
+    UserDomainAccess row for THAT Domain, never from the active Domain
+    (security review 2026-11-25). Super Admin → SUPER_ADMIN everywhere; no
+    row / inactive user → VIEWER."""
+    if user is None or not getattr(user, "is_active", True):
+        return Role.VIEWER
+    if getattr(user, "is_super_admin", False):
+        return Role.SUPER_ADMIN
+    if domain_id is None:
+        return Role.VIEWER
+    access = _domain_access_for_user(user.id, int(domain_id))
+    if access is None:
+        return Role.VIEWER
+    return _ROLE_BY_NAME.get((access.role or "").lower(), Role.VIEWER)
+
+
+def assigned_role_in_domain(user, domain_id):
+    """The role a TARGET user is ASSIGNED in ``domain_id`` — its stored
+    role, whatever ``is_active`` says (a deactivated Global Admin is still a
+    Global Admin to rank against). Fails CLOSED: returns None — "cannot be
+    outranked by anyone but a Super Admin" — on a lookup error, an unknown /
+    empty role string, or a legacy global admin (``User.role == 'admin'``)
+    with no row for that Domain. Super Admin (active or not) → SUPER_ADMIN.
+    Use role_in_domain() for the EDITOR (an inactive editor has no power)."""
+    if user is None:
+        return None
+    if getattr(user, "is_super_admin", False):
+        return Role.SUPER_ADMIN
+    try:
+        from webapp.models import UserDomainAccess
+        access = UserDomainAccess.query.filter_by(
+            user_id=user.id, domain_id=int(domain_id)).first()
+    except Exception:
+        return None
+    if access is None:
+        return None if (getattr(user, "role", "") or "").lower() == "admin" else Role.VIEWER
+    return _ROLE_BY_NAME.get((access.role or "").lower())        # unknown → None
+
+
+def current_user():
+    """The authenticated, active User row of the request, or None."""
+    return _current_user_row()
+
+
 def is_super_admin() -> bool:
     """True only for Super Admin (the platform bootstrap user)."""
     return current_role_for_active_domain() == Role.SUPER_ADMIN
@@ -212,6 +261,31 @@ def _require_login(view, *args, **kwargs):
 def _forbid(message: str = "You don't have permission to access this page."):
     flash(message, "danger")
     return redirect(url_for("index"))
+
+
+def active_domain_access_guard():
+    """Second layer for Domain-scoped blueprints whose legacy gate only checks
+    the admin ROLE (audit S5, 2026-11-25): the request must carry an active
+    Domain, and the user must hold a role in THAT Domain (Operator or higher)
+    or be Super Admin. Returns ``None`` when fine, else the redirect to send.
+
+    A legacy ``User.role == 'admin'`` alone is not enough — it says nothing
+    about which Domain. Skipped when no database is available (JSON-fallback
+    mode has no Domains to check against)."""
+    try:
+        import user_manager
+        if not user_manager._db_available():
+            return None
+    except Exception:
+        pass
+    if getattr(g, "domain", None) is None:
+        flash("Pick a Domain to continue.", "warning")
+        return redirect(url_for("select_profile"))
+    if not is_domain_operator():
+        log.warning("Domain-scoped route blocked for %s: no role in active domain=%s",
+                    (session.get("user") or {}).get("email", "?"), _active_domain_id())
+        return _forbid("You don't have access to this Domain.")
+    return None
 
 
 def super_admin_required(view):

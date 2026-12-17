@@ -219,37 +219,74 @@ def _evict_existing_session(user_email: str):
         existing.close(reason="replaced")
 
 
-def _is_admin(user_email: str) -> bool:
-    import user_manager  # type: ignore
-    return user_manager.is_admin(user_email or "")
-
-
 def _user_row(email: str) -> User | None:
     if not email:
         return None
     return User.query.filter_by(email=email.lower().strip()).first()
 
 
-def _active_domain_id_for_ws() -> int | None:
-    """Resolve the active Domain id from the Flask session.
+def _active_domain_for_ws():
+    """Resolve the active Domain from the Flask session — only an ACTIVE one.
 
     The WebSocket handshake doesn't always carry the same request-scope
     state as a normal HTTP route (Flask-Sock skips the app-level
     ``before_request`` hooks in some configurations), so we resolve
     ``Domain.slug`` from the session directly instead of relying on
-    ``g.domain``. Returns None when no active profile is set — callers
-    treat that as "no scope", which fails the Domain check unless the
-    user is Super Admin.
+    ``g.domain`` — with the same ``is_active`` rule as that hook (an
+    inactive Domain counts as no Domain). Returns None when there is none.
     """
     profile = flask_session.get("active_profile") or {}
     slug = profile.get("tenant")
     if not slug:
         return None
     try:
-        d = Domain.query.filter_by(slug=slug).first()
-        return d.id if d is not None else None
+        return Domain.query.filter_by(slug=slug, is_active=True).first()
     except Exception:
         return None
+
+
+def terminal_access(*, email: str, domain, cred) -> tuple[bool, int, str]:
+    """THE decision for opening a terminal on ``cred`` — taken identically
+    by the HTTP page (``engines.node_terminal``) and the WebSocket handshake
+    (``engines.node_terminal_ws``). Pure apart from two DB reads, so it is
+    unit-tested directly (Domain-scoping sweep 2026-11-25).
+
+    Returns ``(allowed, ws_close_code, reason)``:
+      * an authenticated, active user                          else 4401;
+      * the credential exists, an active Domain is selected, the user holds
+        a role in it (audit S5) and the credential is THAT Domain's — a
+        credential with no Domain is Super Admin only; Super Admin may use
+        any credential (C4: cross-Domain ops are their role) but still
+        needs an active Domain                     else 4404 (not found) /
+                                                        4403 (no access);
+      * admin level: Super Admin, legacy ``User.role == 'admin'`` or an
+        admin / global_admin role in that Domain (the legacy
+        ``admin_required`` decision)                           else 4403.
+    """
+    from webapp.domain_scope import domain_access_decision
+    user = _user_row(email)
+    if user is None or not user.is_active:
+        return False, 4401, "not authenticated"
+    if cred is None:
+        return False, 4404, "credential not found"
+    ok, why = domain_access_decision(user=user, domain=domain,
+                                     row_domain_id=cred.domain_id, check_row=True)
+    if not ok:
+        if why == "not found":
+            return False, 4404, "credential not found"
+        return False, 4403, why
+    if not user.is_super_admin:
+        access = None
+        try:
+            from webapp.models import UserDomainAccess
+            access = UserDomainAccess.query.filter_by(
+                user_id=user.id, domain_id=domain.id).first()
+        except Exception:
+            access = None
+        if (user.role or "") != "admin" and (
+                access is None or (access.role or "") not in ("admin", "global_admin")):
+            return False, 4403, "admin role required"
+    return True, 0, "ok"
 
 
 # ── Route registration ───────────────────────────────────────────────────
@@ -277,39 +314,20 @@ def register_routes(app):
             ws.close(reason=4401, message="not authenticated")
             return
         email = (flask_session["user"].get("email") or "").lower()
-        if not _is_admin(email):
-            log.warning("[term-ws] %s not admin — closing 4403", email)
-            ws.close(reason=4403, message="admin role required")
-            return
 
-        cred = db.session.get(DhcpEngineCredential, cred_id)
-        if cred is None:
-            log.warning("[term-ws] cred %s not found — closing 4404", cred_id)
-            ws.close(reason=4404, message="credential not found")
-            return
-
-        # C4: Domain-Scoping — Domain Admin in Domain A must not SSH
-        # into Domain B's engines via a cred_id from another Domain.
-        # Super Admin is exempt (cross-Domain ops are their job). We
-        # close with the same 4404 "not found" code so we don't leak
-        # the existence of credentials in other Domains.
-        #
-        # WebSocket handshakes don't hit Flask's request lifecycle the
-        # same way HTTP routes do — `g.domain` isn't always populated
-        # by the time we land here. Resolve from the session profile
-        # slug ourselves so the gate fires reliably on every connect.
-        active_did = _active_domain_id_for_ws()
-        user_for_check = _user_row(email)
-        is_super = bool(user_for_check and user_for_check.is_super_admin)
-        if (cred.domain_id is not None
-                and cred.domain_id != active_did
-                and not is_super):
-            log.warning(
-                "[term-ws] cross-Domain access blocked — user=%s "
-                "active_domain=%s cred.domain_id=%s engine=%s — closing 4404",
-                email, active_did, cred.domain_id, cred.engine_name,
-            )
-            ws.close(reason=4404, message="credential not found")
+        # C4 + sweep 2026-11-25: the SAME decision as the HTTP page —
+        # active Domain (resolved from the session, is_active only:
+        # Flask-Sock handshakes may skip the app before_request hook),
+        # a role in it, the credential of THAT Domain (no-Domain
+        # credentials are Super Admin only), admin level. A credential of
+        # another Domain closes 4404 exactly like a missing one.
+        cred = db.session.get(DhcpEngineCredential, cred_id)  # domain-scope: terminal_access below
+        allowed, code, why = terminal_access(
+            email=email, domain=_active_domain_for_ws(), cred=cred)
+        if not allowed:
+            log.warning("[term-ws] refused user=%s cred=%s: %s — closing %s",
+                        email, cred_id, why, code)
+            ws.close(reason=code, message=why)
             return
 
         if cred.last_verify_status != "ok":

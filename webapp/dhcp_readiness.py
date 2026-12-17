@@ -173,10 +173,15 @@ def _cluster_coverage_status(domain_id: int,
     return True, []
 
 
-def list_scope_options(tenant: Tenant) -> list[ScopeOption]:
-    """Return every DhcpScope row known for the tenant's Domain(s) as a
-    ScopeOption, each tagged with ready=True/False and the list of unmet
-    requirements so the UI can render greyed-out items with a tooltip.
+def list_scope_options(tenant: Tenant, domain_id) -> list[ScopeOption]:
+    """Return every DhcpScope row of ONE Domain (``domain_id``, which must
+    belong to the tenant) as a ScopeOption, each tagged with ready=True/False
+    and the list of unmet requirements so the UI can render greyed-out items
+    with a tooltip.
+
+    Domain-scoping sweep (2026-11-25): it used to list the scopes of EVERY
+    Domain sharing the tenant (= the SMC server) — a migration project of
+    Domain A was offered Domain B's scopes. No ``domain_id`` → no options.
 
     Scopes that haven't been opted into FlexEdge management are excluded
     entirely — they never appeared as candidates from the operator's
@@ -187,17 +192,16 @@ def list_scope_options(tenant: Tenant) -> list[ScopeOption]:
     scope's `domain_id` (Phase B.1 backfill made every DhcpScope
     domain-scoped).
     """
-    if not tenant:
+    if not tenant or not domain_id:
         return []
 
-    # Phase B.3: every scope is keyed by domain_id. Resolve via the
-    # tenant's ApiKeys → their Domains, then filter scopes by those
-    # domain_ids. This works without the legacy DhcpScope.tenant_id
-    # column once Phase B.3 drops it.
+    # Phase B.3: every scope is keyed by domain_id. The Domain must be one
+    # of the tenant's (via its ApiKey) — then only ITS scopes are listed.
     from webapp.models import Domain, ApiKey
     domain_ids = [d.id for d in
                   Domain.query.join(ApiKey, Domain.api_key_id == ApiKey.id)
-                              .filter(ApiKey.tenant_id == tenant.id)
+                              .filter(ApiKey.tenant_id == tenant.id,
+                                      Domain.id == int(domain_id))
                               .all()]
     if not domain_ids:
         return []
@@ -249,6 +253,22 @@ def list_scope_options(tenant: Tenant) -> list[ScopeOption]:
             deep_link=deep_link,
         ))
     return options
+
+
+def scope_in_domain(scope_id, domain_id):
+    """The DhcpScope with that id IF it belongs to ``domain_id``, else None.
+
+    Domain-scoping for the migration path (security review 2026-11-25): a
+    FortiGate DHCP server may only be mapped to — deduplicated against,
+    imported into — a scope of the project's own Domain. Fails closed: no
+    Domain → None; a scope with no ``domain_id`` → None."""
+    try:
+        scope_id = int(scope_id)
+    except (TypeError, ValueError):
+        return None
+    if not domain_id:
+        return None
+    return DhcpScope.query.filter_by(id=scope_id, domain_id=int(domain_id)).first()
 
 
 def is_scope_ready(scope_id: int) -> tuple[bool, list[str]]:

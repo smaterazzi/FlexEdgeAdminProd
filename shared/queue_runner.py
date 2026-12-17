@@ -76,6 +76,11 @@ from typing import Callable, Optional
 
 log = logging.getLogger(__name__)
 
+# The states of a change that is still OPEN (not applied / aborted) — the
+# Change Queue's "active" set, incl. the in-flight "pushing". ONE constant
+# (webapp/changes.py, admin Domain re-point refusal).
+OPEN_CHANGE_STATES = ("queued", "pushing", "conflict", "push_failed")
+
 
 # ── Result types ──────────────────────────────────────────────────────────
 
@@ -1747,6 +1752,74 @@ def _handle_install_ssh_rule(change, cfg) -> HandlerResult:
         from datetime import datetime, timezone
 
         with engine_bootstrap_lock(engine_name):
+            # Ownership FIRST, before any SMC call (Domain-scoping sweep
+            # 2026-11-25). Check both new (domain_id) and legacy (tenant_id)
+            # uniqueness to avoid hitting the vestigial UNIQUE(tenant_id,
+            # engine_name) constraint on a stale row. The tenant is shared by
+            # every Domain on that SMC: another Domain's row is never taken
+            # over (it used to be re-stamped with this Domain) — refused with
+            # NO SMC write. A legacy row with no Domain is claimed: its
+            # content is rewritten below from the rule installed now.
+            from webapp.models import Domain
+            domain = db.session.get(Domain, change.domain_id)
+            ak = domain.api_key if domain is not None else None
+            legacy_tenant_id = ak.tenant_id if ak is not None else None
+            # THE ownership predicate (webapp.credentials_manager.foreign_owner):
+            # any other owner of this engine on the same SMC server — incl. a
+            # legacy no-Domain row (no Super Admin in a queue push) — refuses.
+            from webapp.credentials_manager import foreign_owner
+            if domain is None or foreign_owner(DhcpEngineSshAccess, domain,
+                                               engine_name) is not None:
+                return HandlerResult(
+                    success=False,
+                    error=(f"the SSH-rule record for engine {engine_name!r} "
+                           f"belongs to another Domain — refused, nothing "
+                           f"was sent to SMC"))
+            # Push-time source re-check (security review 2026-11-25): a queued
+            # row built before the Domain's source IP changed (e.g. an API-key
+            # re-point cleared it) must not open the rule for the old source.
+            # An explicit per-engine override is validated and recorded.
+            if payload.get("source_override"):
+                from ipaddress import ip_address
+                try:
+                    ip_address(source_ip)
+                except ValueError:
+                    return HandlerResult(success=False,
+                                         error=f"invalid source override {source_ip!r} — refused")
+                try:
+                    from shared.logging import audit
+                    audit("dhcp", "ssh_rule.source_override", target=engine_name,
+                          detail=f"source={source_ip} change={change.id}",
+                          domain_id=change.domain_id, commit=False)
+                except Exception:
+                    pass
+            else:
+                current = (domain.flexedge_source_ip or "").strip()
+                if not current or current != source_ip:
+                    return HandlerResult(
+                        success=False,
+                        error=(f"the Domain's FEA source IP is now "
+                               f"{current or '(not set)'}, the queued rule was built "
+                               f"for {source_ip} — refused, nothing was sent to SMC; "
+                               f"install the rule again"))
+            access = (DhcpEngineSshAccess.query
+                      .filter_by(domain_id=change.domain_id,
+                                 engine_name=engine_name)
+                      .first())
+            if access is None and legacy_tenant_id is not None:
+                legacy = (DhcpEngineSshAccess.query
+                          .filter_by(tenant_id=legacy_tenant_id,
+                                     engine_name=engine_name)
+                          .first())
+                if legacy is not None and legacy.domain_id is not None \
+                        and legacy.domain_id != change.domain_id:
+                    return HandlerResult(
+                        success=False,
+                        error=(f"the SSH-rule record for engine {engine_name!r} "
+                               f"belongs to another Domain — refused, nothing "
+                               f"was sent to SMC"))
+                access = legacy
+
             result = install_ssh_rule(
                 engine_name=engine_name,
                 source_ip=source_ip,
@@ -1759,23 +1832,6 @@ def _handle_install_ssh_rule(change, cfg) -> HandlerResult:
                 return HandlerResult(success=False,
                                      error=f"install_ssh_rule failed: {result.error}")
 
-            # Persist DB record. Check both new (domain_id) and legacy
-            # (tenant_id) uniqueness to avoid hitting the vestigial
-            # UNIQUE(tenant_id, engine_name) constraint on a stale row
-            # from a previous Domain. Same pattern as credentials + scopes.
-            from webapp.models import Domain
-            domain = db.session.get(Domain, change.domain_id)
-            ak = domain.api_key if domain is not None else None
-            legacy_tenant_id = ak.tenant_id if ak is not None else None
-            access = (DhcpEngineSshAccess.query
-                      .filter_by(domain_id=change.domain_id,
-                                 engine_name=engine_name)
-                      .first())
-            if access is None and legacy_tenant_id is not None:
-                access = (DhcpEngineSshAccess.query
-                          .filter_by(tenant_id=legacy_tenant_id,
-                                     engine_name=engine_name)
-                          .first())
             now = datetime.now(timezone.utc)
             csv_dst = ",".join(dest_ips)
             if access:
@@ -1877,10 +1933,27 @@ def _handle_deploy_tls(change, cfg) -> HandlerResult:
         if dep is None:
             return HandlerResult(success=False,
                                  error=f"TLSDeployment #{deployment_id} not found")
+        # Push-time re-check (Domain-scoping sweep 2026-11-25): the payload
+        # names a row id — it must still be the queue row's own Domain's.
+        if dep.domain_id != change.domain_id:
+            return HandlerResult(
+                success=False,
+                error=(f"domain mismatch: change.domain_id={change.domain_id} "
+                       f"deployment.domain_id={dep.domain_id} — refused"))
         cert = db.session.get(ManagedCertificate, dep.certificate_id)
         if cert is None:
             return HandlerResult(success=False,
                                  error=f"Certificate #{dep.certificate_id} not found")
+        # ...and the certificate's lineage (the private key that will be
+        # sent) must be one of FlexEdge's stores and not another Domain's —
+        # covers rows tracked before the sweep and stale queue rows.
+        # The deployment's stored tenant / key must also agree with its
+        # Domain (the session push_one opened is that Domain's).
+        from webapp.tls_deployer import deployment_refusal, lineage_refusal
+        why = deployment_refusal(dep) or lineage_refusal(cert, change.domain_id)
+        if why:
+            return HandlerResult(success=False,
+                                 error=f"refused before any SMC write: {why}")
 
         fullchain = f"{cert.certbot_lineage}/fullchain.pem"
         privkey = f"{cert.certbot_lineage}/privkey.pem"
@@ -2232,6 +2305,14 @@ def _handle_cert_renew(change, cfg) -> HandlerResult:
             return HandlerResult(success=False,
                                  error=f"ManagedCertificate #{cert_id} not found")
 
+        # Push-time re-check (Domain-scoping sweep 2026-11-25), same as
+        # cert_request: the certificate must be the queue row's Domain's.
+        if change.domain_id != cert.domain_id:
+            return HandlerResult(
+                success=False,
+                error=(f"domain mismatch: change.domain_id={change.domain_id} "
+                       f"cert.domain_id={cert.domain_id} — refused"))
+
         result = renew_certificate(
             fqdn=cert.domain,
             is_staging=bool(cert.is_staging),
@@ -2293,6 +2374,14 @@ def _handle_cert_revoke(change, cfg) -> HandlerResult:
         if cert is None:
             return HandlerResult(success=False,
                                  error=f"ManagedCertificate #{cert_id} not found")
+
+        # Push-time re-check (Domain-scoping sweep 2026-11-25), same as
+        # cert_request: the certificate must be the queue row's Domain's.
+        if change.domain_id != cert.domain_id:
+            return HandlerResult(
+                success=False,
+                error=(f"domain mismatch: change.domain_id={change.domain_id} "
+                       f"cert.domain_id={cert.domain_id} — refused"))
 
         fqdn = cert.domain
         result = revoke_certificate(
@@ -2371,6 +2460,14 @@ def _handle_cert_dns_verify(change, cfg) -> HandlerResult:
             return HandlerResult(
                 success=False, error=f"ManagedCertificate #{cert_id} not found",
             )
+
+        # Push-time re-check (Domain-scoping sweep 2026-11-25), same as
+        # cert_request: the certificate must be the queue row's Domain's.
+        if change.domain_id != cert.domain_id:
+            return HandlerResult(
+                success=False,
+                error=(f"domain mismatch: change.domain_id={change.domain_id} "
+                       f"cert.domain_id={cert.domain_id} — refused"))
         if cert.challenge_type != "dns01_manual":
             return HandlerResult(
                 success=False,

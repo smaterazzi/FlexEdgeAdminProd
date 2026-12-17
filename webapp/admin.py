@@ -63,8 +63,187 @@ def admin_required(f):
         if not user_manager.is_admin(user_info.get("email", "")):
             flash("Admin access required.", "danger")
             return redirect(url_for("index"))
+        # Sweep 2026-11-25 (audit S5 applied here too): a legacy admin role
+        # says nothing about WHICH Domain. Super Admin exempt (it may have no
+        # Domain yet on a fresh install).
+        from webapp.auth_roles import active_domain_access_guard, is_super_admin
+        if not is_super_admin():
+            blocked = active_domain_access_guard()
+            if blocked is not None:
+                return blocked
         return f(*args, **kwargs)
     return decorated
+
+
+# ── Who may manage which user (Domain-scoping sweep 2026-11-25) ─────────
+#
+# The Users pages used to let ANY admin flavour (a Domain Admin — even an
+# Operator holding the legacy `User.role='admin'`) list every user of every
+# Domain, edit any user (incl. the Super Admin), deactivate anyone, and tick
+# ANY Domain on the access checkboxes — i.e. grant themselves access to
+# every Domain. Now: a Super Admin manages everyone; anyone else manages
+# only the Domains they administer (admin / global_admin role there, the
+# same set as the invite-operator flow) and only users who belong to no
+# other Domain.
+
+def _manageable_domain_ids():
+    """None = every Domain (Super Admin); else the set of Domain ids the
+    current user administers."""
+    from webapp.auth_roles import is_super_admin
+    if is_super_admin():
+        return None
+    info = session.get("user") or {}
+    me = User.query.filter_by(email=(info.get("email") or "").strip().lower(),
+                              is_active=True).first()
+    if me is None:
+        return set()
+    return {a.domain_id for a in me.domain_accesses
+            if (a.role or "") in ("admin", "global_admin")}
+
+
+def _user_visible(target, manageable) -> bool:
+    if manageable is None:
+        return True
+    if target is None or target.is_super_admin:
+        return False
+    try:
+        from webapp.auth_roles import current_user
+        me = current_user()
+        if me is not None and me.id == target.id:
+            return True                                   # may view themself
+    except Exception:
+        pass
+    return any(a.domain_id in manageable for a in target.domain_accesses)
+
+
+# ── THE tier rule (security review 2026-11-25) ──────────────────────────
+#
+# Role order: Super Admin > Global Admin > Domain Admin > Operator
+# (webapp.auth_roles.Role). To change anything of a user IN a Domain, the
+# editor must hold a role in THAT Domain strictly higher than the target's
+# there, and be Domain Admin+ there. A Super Admin passes everything; nobody
+# but a Super Admin touches a Super Admin; nobody changes themself (role,
+# active flag, Domain list, bypass). User-level fields: the active flag /
+# delete need the editor to outrank the target in EVERY Domain the target
+# has; the e-mail (the identity Entra ID binds to) and the legacy global
+# `User.role` are Super Admin only.
+
+def _editor():
+    from webapp.auth_roles import current_user
+    return current_user()
+
+
+def outranks(editor, target, domain_id) -> bool:
+    """May ``editor`` change ``target``'s access / settings in ``domain_id``?"""
+    from webapp.auth_roles import Role, assigned_role_in_domain, role_in_domain
+    if editor is None or target is None or not editor.is_active:
+        return False                       # an inactive editor has no power
+    if editor.is_super_admin:
+        return True
+    if target.is_super_admin or editor.id == target.id:
+        return False
+    mine = role_in_domain(editor, domain_id)           # editor: EFFECTIVE role
+    theirs = assigned_role_in_domain(target, domain_id)  # target: STORED role, fail closed
+    if theirs is None:
+        return False
+    return mine >= Role.DOMAIN_ADMIN and mine > theirs
+
+
+def outranks_everywhere(editor, target) -> bool:
+    if editor is not None and editor.is_active and editor.is_super_admin \
+            and target is not None:
+        return True
+    doms = [a.domain_id for a in (target.domain_accesses if target else [])]
+    return bool(doms) and all(outranks(editor, target, d) for d in doms)
+
+
+def outranks_somewhere(editor, target) -> bool:
+    if editor is not None and editor.is_active and editor.is_super_admin \
+            and target is not None:
+        return True
+    return any(outranks(editor, target, a.domain_id)
+               for a in (target.domain_accesses if target else []))
+
+
+def _grantable_role(editor, domain_id) -> str:
+    """The role a new access row gets: Super Admin keeps the historical
+    default ('admin'); anyone else grants the tier just below their own
+    there (Global Admin → admin, Domain Admin → operator) — never equal or
+    above."""
+    from webapp.auth_roles import Role, role_in_domain
+    if editor is not None and editor.is_super_admin:
+        return "admin"
+    r = role_in_domain(editor, domain_id)
+    return "admin" if r >= Role.GLOBAL_ADMIN else "operator"
+
+
+def _user_or_refuse(user_id, *, manage: bool):
+    """The User the current admin may see (manage=False) / change as a whole
+    (manage=True: outranks them in every Domain), else None with a flash —
+    another Domain's user reads as "not found"."""
+    target = db.session.get(User, user_id)  # domain-scope: _user_visible / tier rule
+    m = _manageable_domain_ids()
+    if not _user_visible(target, m):
+        flash("User not found.", "danger")
+        return None
+    if manage and not outranks_everywhere(_editor(), target):
+        flash("You need a role above this user's in every Domain they belong to "
+              "(and you cannot change yourself) — ask a Super Admin.", "warning")
+        return None
+    return target
+
+
+def _posted_auth_source(current: str = "entra") -> str:
+    """The sign-in method picked on a user form. "local" only while local
+    accounts are turned on (an account already local stays so)."""
+    from webapp.local_auth import local_auth_enabled
+    want = request.form.get("auth_source") or current
+    if want == "local" and (current == "local" or local_auth_enabled()):
+        return "local"
+    return "entra"
+
+
+def _send_local_invitation(user) -> None:
+    from webapp.local_auth import local_auth_enabled, send_invitation
+    if user.auth_source == "local" and user.is_active and local_auth_enabled():
+        send_invitation(user)
+        flash(f"An e-mail invites {user.email} to choose a password.", "info")
+
+
+def _form_domains():
+    """Domains offered on the user form: all (Super Admin) or the editor's."""
+    m = _manageable_domain_ids()
+    ds = _active_domains_for_form()
+    return ds if m is None else [d for d in ds if d.id in m]
+
+
+# ── Source IP of a new / re-pointed Domain (security review 2026-11-25) ─
+
+def _key_source_ip(api_key, domain_label: str) -> str:
+    """The source IP a Domain created on ``api_key`` starts with: the value
+    typed for that key (``api_keys.flexedge_source_ip``). When the key's
+    tenant carries a different one, it is NOT silently picked — flash both,
+    store the API-key one, audit it. (The tenant-first precedence lives only
+    in the one-time migration backfill, db_init.backfill_domain_source_ips.)"""
+    if api_key is None:
+        return ""
+    k_ip = (api_key.flexedge_source_ip or "").strip()
+    t = getattr(api_key, "tenant", None)
+    t_ip = ((t.flexedge_source_ip if t is not None else "") or "").strip()
+    if t_ip and t_ip != k_ip:
+        flash(f"Domain {domain_label}: the API key's source IP ({k_ip or 'empty'}) "
+              f"differs from its tenant's ({t_ip}) — the API key's was stored; "
+              f"check it on /dhcp/credentials.", "warning")
+        try:
+            from shared.logging import audit
+            # commit=False: the row joins the caller's transaction (the
+            # Domain creation) instead of committing it half-way.
+            audit("admin", "domain.source_ip_choice", target=domain_label,
+                  detail=f"api_key={k_ip or '-'} tenant={t_ip} stored=api_key",
+                  commit=False)
+        except Exception:
+            pass
+    return k_ip
 
 
 # ── Dashboard ───────────────────────────────────────────────────────────
@@ -206,6 +385,7 @@ def domain_new():
             slug = _ensure_unique_slug(_slugify_domain(display_name, fallback="domain"))
 
         domain = Domain(
+            flexedge_source_ip=_key_source_ip(api_key, slug),  # the key's typed value
             api_key_id=api_key.id,
             smc_domain_name=smc_domain_name,
             display_name=display_name,
@@ -236,13 +416,73 @@ def domain_edit(id):
         new_slug = (request.form.get("slug") or "").strip()
         new_api_key_id = int(request.form.get("api_key_id") or domain.api_key_id)
 
+        repoint = None
+        from shared.queue_runner import OPEN_CHANGE_STATES
+        from webapp.models import PendingChange
+
+        def _open_changes():
+            return (PendingChange.query
+                    .filter(PendingChange.domain_id == domain.id,
+                            PendingChange.state.in_(OPEN_CHANGE_STATES))
+                    .count())
+
+        def _refuse_open(n):
+            flash(f"{n} pending change(s) in this Domain were built for its current "
+                  f"SMC — push or abort them first (Change Queue), then change the "
+                  f"API key / SMC domain.", "danger")
+            return redirect(url_for("admin.domain_edit", id=domain.id))
+
+        if new_api_key_id != domain.api_key_id or new_smc_domain != domain.smc_domain_name:
+            # A re-point — another API key OR another SMC admin-domain =
+            # possibly another SMC / egress (security review 2026-11-25).
+            # Validate the key; refuse while open changes (incl. in-flight
+            # "pushing") exist; clear the stored source IP IN THE SAME
+            # TRANSACTION; audit + drop the SMC cache only after the commit.
+            new_key = db.session.get(ApiKey, new_api_key_id)
+            if new_key is None or not new_key.is_active:
+                flash("That API key does not exist or is not active.", "danger")
+                return redirect(url_for("admin.domain_edit", id=domain.id))
+            pending = _open_changes()
+            if pending:
+                return _refuse_open(pending)
+            repoint = (domain.api_key_id, new_api_key_id, domain.flexedge_source_ip or "",
+                       domain.smc_domain_name, new_smc_domain)
+            domain.flexedge_source_ip = ""
+
         domain.api_key_id = new_api_key_id
         domain.smc_domain_name = new_smc_domain
         domain.display_name = new_display
         if new_slug and new_slug != domain.slug:
             domain.slug = _slugify_domain(new_slug, fallback="domain")
         try:
-            db.session.commit()
+            if repoint is not None:
+                # Re-query right before the commit, in this transaction.
+                db.session.flush()
+                pending = _open_changes()
+                if pending:
+                    db.session.rollback()
+                    return _refuse_open(pending)
+            db.session.commit()                       # ONE transaction
+            if repoint is not None:
+                old_key, new_key_id, old_ip, old_smc, new_smc = repoint
+                try:
+                    from shared.logging import audit
+                    audit("admin", "domain.source_ip_reset", target=domain.slug,
+                          detail=f"api_key {old_key} -> {new_key_id}; "
+                                 f"smc_domain {old_smc!r} -> {new_smc!r}; "
+                                 f"source_ip {old_ip or '-'} -> (cleared)")
+                except Exception:
+                    pass
+                try:
+                    from shared.smc_cache import invalidate_all
+                    invalidate_all()
+                except Exception:
+                    pass
+                flash(f"API key / SMC domain changed: the Domain's FlexEdge source IP "
+                      f"({old_ip or 'empty'}) was cleared — set the one this SMC "
+                      f"sees on /dhcp/credentials before installing SSH rules. "
+                      f"Enrolled engine credentials and SSH-rule records of this "
+                      f"Domain still describe the previous SMC's engines.", "warning")
             flash(f"Domain '{domain.display_name}' updated.", "success")
             return redirect(url_for("admin.domains"))
         except Exception as e:
@@ -362,18 +602,25 @@ def users():
                       .joinedload(UserDomainAccess.domain))
              .order_by(User.email)
              .all())
-    return render_template("admin/users.html", users=items)
+    m = _manageable_domain_ids()
+    items = [u for u in items if _user_visible(u, m)]
+    return render_template("admin/users.html", users=items,
+                           visible_domain_ids=m)
 
 
 @admin_bp.route("/users/new", methods=["GET", "POST"])
 @admin_required
 def user_new():
+    from webapp.auth_roles import is_super_admin
     if request.method == "POST":
         user = User(
             email=request.form["email"].strip().lower(),
             display_name=request.form.get("display_name", "").strip(),
-            role=request.form.get("role", "viewer"),
+            # The legacy global role (it opens the admin portal) is a Super
+            # Admin decision; Domain roles go on the access rows.
+            role=(request.form.get("role", "viewer") if is_super_admin() else "viewer"),
             is_active="is_active" in request.form,
+            auth_source=_posted_auth_source(),
         )
         db.session.add(user)
         try:
@@ -381,24 +628,56 @@ def user_new():
             _update_user_domain_accesses(user, request.form)
             db.session.commit()
             flash(f"User '{user.email}' created.", "success")
+            _send_local_invitation(user)
             return redirect(url_for("admin.users"))
         except Exception as e:
             db.session.rollback()
             flash(_friendly_db_error(e, "create the user"), "danger")
 
     return render_template("admin/user_form.html", user=None,
-                           domains=_active_domains_for_form())
+                           domains=_form_domains())
 
 
 @admin_bp.route("/users/<int:id>/edit", methods=["GET", "POST"])
 @admin_required
 def user_edit(id):
-    user = User.query.get_or_404(id)
+    from webapp.auth_roles import is_super_admin
+    user = _user_or_refuse(id, manage=False)
+    if user is None:
+        return redirect(url_for("admin.users"))
     if request.method == "POST":
-        user.email = request.form["email"].strip().lower()
+        editor = _editor()
+        sup = is_super_admin()
+        new_email = (request.form.get("email") or "").strip().lower()
+        if not sup and new_email and new_email != user.email:
+            flash("Changing a user's e-mail (the identity Entra ID signs in) is "
+                  "Super Admin only — nothing was saved.", "danger")
+            return redirect(url_for("admin.user_edit", id=user.id))
+        if not sup and not outranks_somewhere(editor, user):
+            flash("You need a role above this user's in one of their Domains — "
+                  "nothing was saved.", "danger")
+            return redirect(url_for("admin.user_edit", id=user.id))
+        if sup:
+            method = _posted_auth_source(user.auth_source)
+            if user.is_super_admin and method == "local":
+                flash("A Super Admin signs in with Microsoft — method unchanged.", "warning")
+                method = user.auth_source
+            if method != user.auth_source or (new_email and new_email != user.email):
+                # Another mailbox / method must prove itself again; open
+                # local sessions end.
+                from webapp.local_auth import clear_local_password
+                clear_local_password(user)
+            user.auth_source = method
+            user.email = new_email or user.email
+            user.role = request.form.get("role", "viewer")
         user.display_name = request.form.get("display_name", "").strip()
-        user.role = request.form.get("role", "viewer")
-        user.is_active = "is_active" in request.form
+        wants_active = "is_active" in request.form
+        if wants_active != user.is_active:
+            if sup or outranks_everywhere(editor, user):
+                user.is_active = wants_active
+            else:
+                flash("Active flag unchanged: you don't outrank this user in every "
+                      "Domain they belong to.", "warning")
         try:
             _update_user_domain_accesses(user, request.form)
             db.session.commit()
@@ -409,7 +688,7 @@ def user_edit(id):
             flash(_friendly_db_error(e, "update the user"), "danger")
 
     return render_template("admin/user_form.html", user=user,
-                           domains=_active_domains_for_form(),
+                           domains=_form_domains(),
                            bypass_panel=_bypass_panel_for_user(user))
 
 
@@ -431,7 +710,7 @@ def _bypass_panel_for_user(user):
     )
 
     out = []
-    domains = _active_domains_for_form()
+    domains = _form_domains()
     for d in domains:
         user_state = list_user_bypasses(d, user)
         cap_state = list_domain_capabilities(d)
@@ -442,7 +721,8 @@ def _bypass_panel_for_user(user):
                 "feature_label":  flabel,
                 "enabled":        bool(user_state.get(fkey, False)),
                 "capability_on":  bool(cap_state.get(fkey, False)),
-                "can_edit":       can_edit_user_bypass(d, fkey),
+                "can_edit":       (can_edit_user_bypass(d, fkey)
+                                   and outranks(_editor(), user, d.id)),
             })
     return out
 
@@ -461,17 +741,24 @@ def user_bypass(id):
     Global always allowed; Domain Admin only when domain capability is
     ON for that feature).
     """
-    target = User.query.get_or_404(id)
+    target = _user_or_refuse(id, manage=False)
+    if target is None:
+        return redirect(url_for("admin.users"))
+    editor = _editor()
 
     from shared.queue_settings import (
         list_bypass_features, can_edit_user_bypass, set_user_bypass,
     )
     me_email = (session.get("user") or {}).get("email", "")
 
-    domains = _active_domains_for_form()
+    domains = _form_domains()
     changed = 0
     skipped = 0
     for d in domains:
+        if not outranks(editor, target, d.id):
+            # A bypass skips Change Queue review: only a role strictly above
+            # the target's in THAT Domain grants it, never to oneself.
+            continue
         for fkey, _ in list_bypass_features():
             if not can_edit_user_bypass(d, fkey):
                 # Editor not allowed to touch this combination — skip
@@ -498,7 +785,9 @@ def user_bypass(id):
 @admin_bp.route("/users/<int:id>/delete", methods=["POST"])
 @admin_required
 def user_delete(id):
-    user = User.query.get_or_404(id)
+    user = _user_or_refuse(id, manage=True)
+    if user is None:
+        return redirect(url_for("admin.users"))
     user.is_active = False
     db.session.commit()
     flash(f"User '{user.email}' deactivated.", "warning")
@@ -509,13 +798,12 @@ def user_delete(id):
 def invite_operator():
     """Invite a Domain Operator (Q13).
 
-    Domain Admin (or higher) enters an Azure AD email + picks a Domain
+    Domain Admin (or higher) enters an email + sign-in method + a Domain
     they have admin rights on. We look up or create the User row and
     grant `UserDomainAccess(role='operator')` on the chosen Domain.
 
-    The user logs in normally via Azure AD afterwards — there is no
-    email-magic-link flow today (parked as a TODO per Q13a). Display
-    name is filled in on first login from the OIDC claims.
+    The user then logs in with Microsoft, or — local account, when turned
+    on — registers with that address (webapp/local_auth.py).
     """
     # Allowed: Super + Global + Domain Admin (Q13).
     from webapp.auth_roles import (
@@ -544,7 +832,7 @@ def invite_operator():
     email = (request.form.get("email") or "").strip().lower()
     domain_id_raw = (request.form.get("domain_id") or "").strip()
     if not email or "@" not in email:
-        flash("Enter a valid Azure AD email address.", "danger")
+        flash("Enter a valid email address.", "danger")
         return render_template("admin/invite_operator.html",
                                domains=invitable, form_values=request.form)
     try:
@@ -567,13 +855,28 @@ def invite_operator():
             display_name="",      # filled in on first Azure AD login
             role="viewer",        # legacy role; per-Domain role on access row
             is_active=True,
+            auth_source=_posted_auth_source(),
         )
         db.session.add(user)
         db.session.flush()
         created_user = True
     else:
         if not user.is_active:
-            user.is_active = True
+            if _is_sa() or outranks_everywhere(inviter, user):
+                user.is_active = True
+            else:
+                flash(f"{email} is deactivated — only someone who outranks them in "
+                      f"all their Domains (or a Super Admin) can reactivate them.",
+                      "danger")
+                return render_template("admin/invite_operator.html",
+                                       domains=invitable, form_values=request.form)
+        if not _is_sa() and not outranks(inviter, user, domain.id):
+            # The tier rule (stored roles, fail closed): never re-invite a
+            # Super Admin, a legacy global admin, or anyone at / above the
+            # inviter's rank in that Domain.
+            flash("User not found.", "danger")
+            return render_template("admin/invite_operator.html",
+                                   domains=invitable, form_values=request.form)
         created_user = False
 
     existing = (UserDomainAccess.query
@@ -610,8 +913,14 @@ def invite_operator():
     except Exception:
         pass
 
-    flash(f"Invited {email} as Operator on {domain.display_name}. "
-          f"They can log in via Azure AD now.", "success")
+    if user.auth_source == "local" and not user.local_password_hash:
+        flash(f"Invited {email} as Operator on {domain.display_name}. "
+              f"They register with this address to choose a password.", "success")
+        _send_local_invitation(user)
+    else:
+        how = "e-mail and password" if user.auth_source == "local" else "Microsoft"
+        flash(f"Invited {email} as Operator on {domain.display_name}. "
+              f"They can sign in with {how} now.", "success")
     return redirect(url_for("admin.user_edit", id=user.id))
 
 
@@ -622,8 +931,11 @@ def _domains_inviter_can_manage(inviter, is_super, is_global) -> list[Domain]:
     Admin can only invite into Domains where they hold `role='admin'`
     (or higher) on `UserDomainAccess`.
     """
-    if is_super or is_global:
+    if is_super:
         return _active_domains_for_form()
+    # A Global Admin is per-Domain (auth_roles): like a Domain Admin, only
+    # the Domains they hold admin / global_admin in (sweep 2026-11-25 — it
+    # used to be every Domain).
     if inviter is None:
         return []
     eligible_ids = {
@@ -668,7 +980,16 @@ def _update_user_domain_accesses(user, form):
         # Operator marked something default that isn't checked — ignore the default.
         default_id = None
 
-    existing = {a.domain_id: a for a in user.domain_accesses}
+    # Security review 2026-11-25 — the tier rule: only Domains where the
+    # editor outranks the user (Domain Admin+ there, strictly above the
+    # user's role there, never oneself) are touched; posted ids outside that
+    # set are ignored and existing accesses outside it are preserved as-is.
+    editor = _editor()
+    allowed = {d.id for d in _active_domains_for_form() if outranks(editor, user, d.id)}
+    selected_ids = {i for i in selected_ids if i in allowed}
+    if default_id is not None and default_id not in allowed:
+        default_id = None
+    existing = {a.domain_id: a for a in user.domain_accesses if a.domain_id in allowed}
 
     # Add newly-checked
     for did in selected_ids - existing.keys():
@@ -678,6 +999,7 @@ def _update_user_domain_accesses(user, form):
         access = UserDomainAccess(
             user_id=user.id,
             domain_id=did,
+            role=_grantable_role(editor, did),
             is_default=(did == default_id),
         )
         db.session.add(access)
@@ -728,6 +1050,15 @@ def api_key_new():
         verify_ssl = "verify_ssl" in request.form
         api_version = (request.form.get("api_version", "") or "").strip() or None
         flexedge_source_ip = (request.form.get("flexedge_source_ip", "") or "").strip()
+        if flexedge_source_ip:
+            # It becomes the allowed SOURCE of SSH rules: never store junk.
+            from ipaddress import ip_address
+            try:
+                ip_address(flexedge_source_ip)
+            except ValueError:
+                flash(f"Invalid FlexEdge source IP {flexedge_source_ip!r} — nothing "
+                      f"was created.", "danger")
+                return redirect(url_for("admin.api_key_new"))
         smc_domain_name = (request.form.get("smc_domain_name", "") or "").strip() or "Shared Domain"
         domain_slug_raw = (request.form.get("domain_slug", "") or "").strip()
 
@@ -782,6 +1113,7 @@ def api_key_new():
         else:
             domain_slug = _ensure_unique_slug(_slugify_domain(name, fallback="domain"))
         domain = Domain(
+            flexedge_source_ip=flexedge_source_ip,  # the value typed in this form
             api_key_id=key.id,
             smc_domain_name=smc_domain_name,
             display_name=f"{name} · {smc_domain_name}",
@@ -1136,6 +1468,7 @@ def migrate_json():
                 domain = Domain.query.filter_by(api_key_id=existing_key.id).first()
                 if domain is None:
                     domain = Domain(
+                        flexedge_source_ip=_key_source_ip(existing_key, f"json-import-{existing_key.id}"),
                         api_key_id=existing_key.id,
                         smc_domain_name=tenant.default_domain or "Shared Domain",
                         display_name=f"{tenant.name} · {tenant.default_domain or 'Shared Domain'}",

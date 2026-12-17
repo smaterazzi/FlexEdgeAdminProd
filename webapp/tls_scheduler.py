@@ -69,11 +69,17 @@ def handle_renewal_webhook(domain: str) -> dict:
     # Per-Domain bucket so we can emit one audit row per Domain at the
     # end with its own count + status breakdown.
     by_domain: dict[int, dict] = {}
+    from webapp.tls_deployer import deployment_refusal, lineage_refusal
     for dep in deps:
-        if not dep.tenant.is_active or not dep.api_key.is_active:
+        # Security review 2026-11-25: each deployment runs with ITS Domain's
+        # SMC config (tls_deployer._smc_cfg_for_deployment); one that fails
+        # the consistency / lineage checks is skipped and logged — no SMC call.
+        why = deployment_refusal(dep) or lineage_refusal(cert, dep.domain_id)
+        if why:
+            logger.warning("renewal webhook: deployment %s skipped — %s", dep.id, why)
             results.append({
                 "deployment_id": dep.id, "status": "skipped",
-                "reason": "inactive tenant or API key",
+                "reason": why,
             })
             bucket = by_domain.setdefault(
                 dep.domain_id or 0,

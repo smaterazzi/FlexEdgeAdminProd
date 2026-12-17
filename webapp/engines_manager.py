@@ -50,6 +50,11 @@ def admin_required(f):
         if not user_manager.is_admin(user_info.get("email", "")):
             flash("Admin access required.", "danger")
             return redirect(url_for("index"))
+        # Audit S5: the admin role alone says nothing about WHICH Domain.
+        from webapp.auth_roles import active_domain_access_guard
+        blocked = active_domain_access_guard()
+        if blocked is not None:
+            return blocked
         return f(*args, **kwargs)
     return decorated
 
@@ -70,6 +75,11 @@ def profile_required_admin(f):
         if "active_domain" not in session:
             flash("Select an SMC domain to continue.", "warning")
             return redirect(url_for("select_domain"))
+        # Audit S5: the admin role alone says nothing about WHICH Domain.
+        from webapp.auth_roles import active_domain_access_guard
+        blocked = active_domain_access_guard()
+        if blocked is not None:
+            return blocked
         return f(*args, **kwargs)
     return decorated
 
@@ -88,14 +98,16 @@ def _user_cfg() -> dict:
     if not profile:
         raise ValueError("No SMC profile selected.")
     import user_manager
-    return {
+    from webapp.domain_scope import bind_cfg_to_active_domain
+    # Same binding as app.get_user_cfg (security review 2026-11-25).
+    return bind_cfg_to_active_domain({
         "smc_url":      profile["smc_url"],
         "api_key":      user_manager.active_api_key_plaintext(profile),
         "verify_ssl":   profile.get("verify_ssl", False),
         "timeout":      profile.get("timeout", 120),
         "domain":       session.get("active_domain"),
         "retry_on_busy": True,
-    }
+    })
 
 
 def _current_domain():
@@ -375,6 +387,16 @@ def cluster_forget(engine_name):
     if not creds_to_delete and not access:
         flash(f"No FlexEdge state on record for engine '{engine_name}'.",
               "info")
+        return redirect(url_for("engines.clusters"))
+    # Security review 2026-11-25: removing the SMC rule / uploading the
+    # policy affects every owner of this engine — refuse (no SMC call) when
+    # another Domain (or a legacy no-Domain record) also manages it.
+    from webapp.credentials_manager import foreign_owner
+    from webapp.auth_roles import is_super_admin
+    if access and foreign_owner(DhcpEngineSshAccess, domain_obj, engine_name,
+                                super_admin=is_super_admin()) is not None:
+        flash(f"{engine_name} is also managed from another Domain — refused, "
+              f"nothing was changed.", "danger")
         return redirect(url_for("engines.clusters"))
 
     cred_count = len(creds_to_delete)
@@ -1293,27 +1315,19 @@ def node_terminal(cred_id):
     crafting the cred_id URL. Super Admin bypasses the per-Domain check.
     """
     from webapp.models import DhcpEngineCredential
-    from webapp.auth_roles import is_super_admin
-    cred = db.session.get(DhcpEngineCredential, cred_id)
-    if cred is None:
-        flash("Credential not found.", "danger")
-        return redirect(url_for("engines.clusters"))
-    # C4: Domain-Scoping — Domain Admin in Domain A must not SSH into
-    # Domain B's engines via a cred_id from another Domain. Super Admin
-    # is exempt by design (cross-Domain ops are their job). Returns the
-    # same "not found" message so we don't leak existence of credentials
-    # in other Domains.
-    active_did = getattr(getattr(g, "domain", None), "id", None)
-    if (cred.domain_id is not None
-            and cred.domain_id != active_did
-            and not is_super_admin()):
-        log.warning(
-            "node_terminal: cross-Domain access blocked — "
-            "user=%s active_domain=%s cred.domain_id=%s engine=%s",
-            (session.get("user") or {}).get("email", "?"),
-            active_did, cred.domain_id, cred.engine_name,
-        )
-        flash("Credential not found.", "danger")
+    from webapp.engine_terminal import terminal_access
+    # C4 + sweep 2026-11-25: the SAME decision as the WebSocket handshake
+    # (webapp/engine_terminal.terminal_access). A credential of another
+    # Domain — or with no Domain, for anyone but a Super Admin — reads as
+    # "not found", exactly like a missing one.
+    cred = db.session.get(DhcpEngineCredential, cred_id)  # domain-scope: terminal_access below
+    email = ((session.get("user") or {}).get("email") or "").lower()
+    allowed, code, why = terminal_access(email=email, domain=getattr(g, "domain", None),
+                                         cred=cred)
+    if not allowed:
+        log.warning("node_terminal: refused user=%s cred=%s: %s", email, cred_id, why)
+        flash("Credential not found." if code == 4404 else
+              "You don't have access to this Domain.", "danger")
         return redirect(url_for("engines.clusters"))
     if cred.last_verify_status != "ok":
         flash("This credential is not verified — re-enroll it before using the terminal.",

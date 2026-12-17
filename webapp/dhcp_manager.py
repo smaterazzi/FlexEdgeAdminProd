@@ -69,6 +69,11 @@ def admin_required(f):
         if not user_manager.is_admin(user_info.get("email", "")):
             flash("Admin access required.", "danger")
             return redirect(url_for("index"))
+        # Audit S5: the admin role alone says nothing about WHICH Domain.
+        from webapp.auth_roles import active_domain_access_guard
+        blocked = active_domain_access_guard()
+        if blocked is not None:
+            return blocked
         return f(*args, **kwargs)
     return decorated
 
@@ -325,23 +330,16 @@ def _in_active_domain(scope) -> bool:
     Fails CLOSED: no active Domain on the request → nothing is in scope. A
     legacy row with no ``domain_id`` (pre-revamp data) has no provable owner,
     so it is Super Admin only; a Super Admin re-running scope discovery
-    on its engine claims it for the active Domain (``scopes_discover``)."""
-    from flask import g
-    active = getattr(g, "domain", None)
-    if scope is None or active is None:
-        return False
-    if scope.domain_id is not None:
-        return scope.domain_id == active.id
-    try:
-        from webapp.auth_roles import is_super_admin
-        return bool(is_super_admin())
-    except Exception:
-        return False
+    on its engine claims it for the active Domain (``scopes_discover``).
+    The rule itself lives in webapp/domain_scope.py (sweep 2026-11-25)."""
+    from webapp.domain_scope import row_in_active_domain
+    return row_in_active_domain(scope)
 
 
 def _scope_or_404(scope_id: int) -> DhcpScope:
-    scope = db.session.get(DhcpScope, scope_id)
-    if not scope or not _in_active_domain(scope):
+    from webapp.domain_scope import get_in_domain
+    scope = get_in_domain(DhcpScope, scope_id)
+    if scope is None:
         flash("Scope not found.", "danger")
         return None
     return scope
@@ -349,10 +347,8 @@ def _scope_or_404(scope_id: int) -> DhcpScope:
 
 def _reservation_in_domain(reservation_id: int):
     """A reservation of the active Domain, else ``None`` (same rule)."""
-    res = db.session.get(DhcpReservation, reservation_id)
-    if res is None or not _in_active_domain(res.scope):
-        return None
-    return res
+    from webapp.domain_scope import get_in_domain
+    return get_in_domain(DhcpReservation, reservation_id, owner=lambda r: r.scope)
 
 
 def _scope_with_creds_or_redirect(scope_id: int) -> DhcpScope:
@@ -483,8 +479,12 @@ def _domain_from_form(tenant_id: int, api_key_id: int) -> Domain | None:
     treat that as "Phase A migration didn't run for this key" and bail out.
     """
     active = getattr(g, "domain", None)
-    if active is not None and getattr(active, "api_key_id", None) == api_key_id:
-        return active
+    if active is not None:
+        # Domain-scoping sweep 2026-11-25: inside a request with an active
+        # Domain, a form key that is not that Domain's resolves to NOTHING —
+        # it used to fall back to "the first Domain on that key", i.e.
+        # possibly another Domain's.
+        return active if getattr(active, "api_key_id", None) == api_key_id else None
     return Domain.query.filter_by(api_key_id=api_key_id).first()
 
 
@@ -541,14 +541,29 @@ def _assert_active_domain_match(tenant_id: int, key_id: int):
 
 
 def _domain_ids_for_tenant(tenant_id: int) -> list[int]:
-    """All active Domain ids belonging to the tenant via its ApiKeys.
+    """The Domain ids a credentials-wizard form's ``tenant_id`` may address.
 
     Used by the few credentials-wizard routes that POST only `tenant_id`
     (no api_key_id) to filter feature tables that are now keyed by
-    `domain_id`. After Phase B.3 drops feature-table tenant_id columns,
-    this is the bridge between the legacy tenant-cascade form and the
-    domain-scoped data model.
+    `domain_id`.
+
+    Domain-scoping sweep 2026-11-25: inside a request it is ONLY the active
+    Domain (when the tenant is its tenant). It used to return every Domain
+    of the tenant — i.e. every Domain on the same SMC server — so the
+    wizard's apply / rule routes could pick up another Domain's credential
+    or SSH-rule record. Out of a request (CLI) the old answer stands.
     """
+    try:
+        from flask import has_request_context
+        in_request = has_request_context()
+    except Exception:
+        in_request = False
+    if in_request:
+        active = getattr(g, "domain", None)
+        ak = getattr(active, "api_key", None) if active is not None else None
+        if ak is None or ak.tenant_id != tenant_id:
+            return []
+        return [active.id]
     return [d.id for d in
             Domain.query.join(ApiKey, Domain.api_key_id == ApiKey.id)
                         .filter(ApiKey.tenant_id == tenant_id,

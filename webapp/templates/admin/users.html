@@ -10,6 +10,11 @@
         </ol>
     </nav>
     <div class="d-flex gap-2">
+        {% if is_super_admin %}
+        <a href="{{ url_for('local_auth_admin.settings') }}" class="btn btn-outline-secondary btn-sm">
+            <i class="bi bi-envelope-check me-1"></i>Local accounts
+        </a>
+        {% endif %}
         {% if is_domain_admin %}
         <a href="{{ url_for('admin.invite_operator') }}" class="btn btn-outline-info btn-sm">
             <i class="bi bi-person-plus me-1"></i>Invite Operator
@@ -46,7 +51,13 @@
             <tbody>
                 {% for u in users %}
                 <tr class="{% if not u.is_active %}opacity-50{% endif %}">
-                    <td>{{ u.email }}</td>
+                    <td>{{ u.email }}
+                        {% if u.auth_source == 'local' %}
+                        <span class="badge bg-secondary" title="Signs in with e-mail + password + code">local</span>
+                        {% if not u.local_password_hash %}<span class="badge bg-warning text-dark">not registered yet</span>
+                        {% elif not u.domain_accesses %}<span class="badge bg-warning text-dark">waiting for access</span>{% endif %}
+                        {% endif %}
+                    </td>
                     <td>{{ u.display_name or '—' }}</td>
                     <td>
                         {% if u.role == 'admin' %}
@@ -57,7 +68,7 @@
                     </td>
                     <td>
                         {% for access in u.domain_accesses %}
-                        {% if access.domain %}
+                        {% if access.domain and (visible_domain_ids is none or access.domain_id in visible_domain_ids) %}
                         <span class="badge {% if access.is_default %}bg-info{% else %}bg-secondary{% endif %} me-1"
                               title="slug: {{ access.domain.slug }}{% if access.is_default %} (default){% endif %}">
                             {{ access.domain.display_name }}{% if access.is_default %} <i class="bi bi-star-fill" style="font-size:0.65rem;"></i>{% endif %}

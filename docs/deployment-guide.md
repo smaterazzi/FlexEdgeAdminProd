@@ -37,6 +37,27 @@ The resulting `.env` must contain `FLASK_SECRET_KEY`, `AZURE_TENANT_ID`, `AZURE_
 
 ---
 
+## Local accounts (users without Azure AD)
+
+Optional, off by default. The first administrator always signs in with Azure AD.
+
+1. As Super Admin open **Admin → Users → Local accounts** (`/admin/local-auth`).
+2. Fill in the mail server for the codes, save, and use **Send me a test e-mail**. Without working e-mail nobody with a local account can sign in.
+3. Turn on **Allow sign-in with e-mail and password**. Leave **Anyone can register** off to accept only people you add or invite; when on, you can limit it to some e-mail domains.
+
+**Invite someone:** Users → Invite Operator (or Add User) → *Signs in with: E-mail + password + code*. They get an e-mail with the registration link and have access as soon as they confirm the code.
+
+**Someone registered on their own:** Super Admins get an e-mail, and Users shows *waiting for access*. Use **Invite Operator** with the same address for Operator access. Ticking a Domain on the user's edit page as Super Admin gives **Domain Admin** access.
+
+Set `PUBLIC_URL` so the invitation link is always right. Keep `FLASK_SECRET_KEY` set: codes and sessions depend on it.
+
+| Problem | Check |
+| ------- | ----- |
+| No code arrives | Spam folder; `/logs?feature=auth` for `local.mail_failed`; the test e-mail button |
+| "If … can be used here" but no e-mail | The address may not register: not invited, domain not allowed, or deactivated |
+| "Too many attempts" | 15 minutes for passwords, up to 1 hour (24 for the daily cap) for codes |
+| Person moves to Azure AD | Super Admin: edit the user → *Signs in with: Microsoft* |
+
 ## Data layout (all options)
 
 Everything FlexEdgeAdmin stores lives under **one data root**, `DATA_DIR` (Application Portal spec §4.3; resolver: `shared/paths.py`):

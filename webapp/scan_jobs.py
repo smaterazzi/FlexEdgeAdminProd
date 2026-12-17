@@ -67,11 +67,40 @@ def _cleanup_locked():
             _JOBS.pop(k, None)
 
 
+def _request_domain_id():
+    """The active Domain id of the current request, or None (no request /
+    no Domain)."""
+    try:
+        from flask import g, has_request_context
+        if not has_request_context():
+            return None
+        d = getattr(g, "domain", None)
+        return getattr(d, "id", None)
+    except Exception:
+        return None
+
+
 def _check_owner(s: dict, user_email: str) -> bool:
-    """Don't leak scans across users. Empty user_email = system caller."""
+    """Don't leak scans across users. Empty user_email = system caller.
+
+    Domain-scoping sweep 2026-11-25: a job started in a request with an
+    active Domain is bound to it — read / consume / cancel from a request
+    in another Domain (or with none) reads as "not found", like another
+    user's job. Out-of-request callers (runners, tests) are unaffected."""
     if not user_email:
         return True
-    return (s.get("user_email") or "").lower() == user_email.lower()
+    if (s.get("user_email") or "").lower() != user_email.lower():
+        return False
+    bound = s.get("_domain_id")
+    if bound is not None:
+        try:
+            from flask import has_request_context
+            in_request = has_request_context()
+        except Exception:
+            in_request = False
+        if in_request and _request_domain_id() != bound:
+            return False
+    return True
 
 
 # ── Lifecycle ────────────────────────────────────────────────────────────
@@ -106,6 +135,7 @@ def register_job(*, feature: str, user_email: str, total: int,
     }
     if extra:
         state.update(extra)
+    state["_domain_id"] = _request_domain_id()      # bound to the starting Domain
     with _LOCK:
         _cleanup_locked()
         _JOBS[scan_id] = state
@@ -298,7 +328,7 @@ def get_status(scan_id: str, user_email: str = "") -> Optional[dict]:
         for k, v in s.items():
             if k not in out and k not in ("user_email", "started_at",
                                           "finished_at", "expires_at",
-                                          "report"):
+                                          "report", "_domain_id"):
                 out[k] = v
         return out
 

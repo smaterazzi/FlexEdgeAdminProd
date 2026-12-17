@@ -58,6 +58,11 @@ def admin_required(f):
         if not user_manager.is_admin(user_info.get("email", "")):
             flash("Admin access required.", "danger")
             return redirect(url_for("index"))
+        # Audit S5: the admin role alone says nothing about WHICH Domain.
+        from webapp.auth_roles import active_domain_access_guard
+        blocked = active_domain_access_guard()
+        if blocked is not None:
+            return blocked
         return f(*args, **kwargs)
     return decorated
 
@@ -149,6 +154,120 @@ def _smc_cfg_from_tenant(tenant: Tenant, api_key: ApiKey,
         verify_ssl=tenant.verify_ssl,
         timeout=tenant.timeout,
     )
+
+
+# ── Domain scoping of by-id routes (sweep 2026-11-25) ───────────────────
+#
+# A deployment / certificate of another Domain reads as "not found"; the
+# rule is webapp/domain_scope.py's (fail closed with no active Domain, a
+# row with no Domain is Super Admin only).
+
+def _active_domain():
+    return getattr(g, "domain", None)
+
+
+def _deployment_in_domain(deployment_id):
+    """The TLSDeployment of the active Domain with that id, else None."""
+    from webapp.domain_scope import get_in_domain
+    return get_in_domain(TLSDeployment, deployment_id)
+
+
+def _deployed_in_active_domain(cert) -> bool:
+    active = _active_domain()
+    if active is None or cert is None:
+        return False
+    return (TLSDeployment.query
+            .filter_by(certificate_id=cert.id, domain_id=active.id)
+            .first() is not None)
+
+
+def _cert_visible(cert) -> bool:
+    """Same visibility as the certificate lists (Path I): a certificate of
+    the active Domain, or one deployed in it. A certificate with no Domain
+    that is not deployed here is Super Admin only; another Domain's
+    certificate that is not deployed here is invisible."""
+    from webapp.domain_scope import domain_id_visible
+    active = _active_domain()
+    if cert is None or active is None:
+        return False
+    if cert.domain_id is not None and cert.domain_id == active.id:
+        return True
+    if _deployed_in_active_domain(cert):
+        return True
+    return cert.domain_id is None and domain_id_visible(None)
+
+
+def _cert_in_domain(cert_id):
+    """The ManagedCertificate visible in the active Domain, else None.
+    get_in_domain's single-owner rule cannot express Path I ("or deployed
+    here"), so load and apply _cert_visible (fail closed first)."""
+    if _active_domain() is None:
+        return None
+    try:
+        pk = int(cert_id)
+    except (TypeError, ValueError):
+        return None
+    cert = db.session.get(ManagedCertificate, pk)  # domain-scope: checked below (_cert_visible)
+    return cert if _cert_visible(cert) else None
+
+
+def _cert_owned_here(cert) -> bool:
+    """The certificate row is the active Domain's (no-Domain: Super Admin)."""
+    from webapp.domain_scope import row_in_active_domain
+    return row_in_active_domain(cert)
+
+
+def _cert_deployable(cert) -> bool:
+    """May the active Domain create a deployment of ``cert``? Its own
+    certificate, or a certificate with no Domain that is already deployed
+    here (Super Admin: any certificate with no Domain). Another Domain's
+    certificate — its private key — never."""
+    active = _active_domain()
+    if cert is None or active is None:
+        return False
+    if cert.domain_id is not None:
+        return cert.domain_id == active.id
+    from webapp.domain_scope import domain_id_visible
+    return _deployed_in_active_domain(cert) or domain_id_visible(None)
+
+
+def _active_key_pair(tenant_id, key_id):
+    """``(tenant, api_key)`` when the URL pair is the active Domain's bound
+    Tenant + API key, else None (never another Domain's SMC credentials)."""
+    domain = _active_domain()
+    ak = getattr(domain, "api_key", None) if domain is not None else None
+    if ak is None or not ak.is_active or ak.id != key_id or ak.tenant_id != tenant_id:
+        return None
+    tenant = ak.tenant if getattr(ak, "tenant", None) is not None else None
+    if tenant is None:
+        return None
+    return tenant, ak
+
+
+def _engine_refusal(domain, engine_name: str):
+    """None when ``engine_name`` is one of the active Domain's engines (the
+    shared, cached ``engines`` section), else the reason to refuse."""
+    if not engine_name:
+        return "Pick an engine."
+    try:
+        from webapp import domain_objects
+        from webapp.domain_scope import bind_cfg_to_active_domain
+        cfg = bind_cfg_to_active_domain({"retry_on_busy": True})
+        engines, _cv = domain_objects.engines(domain, cfg)
+    except Exception as exc:
+        return f"Could not check the engine against SMC: {exc}"
+    if engine_name not in {getattr(e, "name", None) for e in engines or []}:
+        return f"Engine {engine_name!r} not found in this Domain."
+    return None
+
+
+def _cascade_cfg(tenant, key) -> SMCConfig:
+    """The cascade talks to the ACTIVE Domain's SMC admin-domain, never the
+    tenant default (which may be another Domain's on a shared API key)."""
+    domain = _active_domain()
+    return _smc_cfg_from_tenant(
+        tenant, key,
+        domain_override=(domain.smc_domain_name or "") if domain is not None else None)
 
 
 # ── Initialization ──────────────────────────────────────────────────────
@@ -256,6 +375,12 @@ def certificates_list():
     live_dir = current_app.config.get("CERTBOT_LIVE_DIR") or _paths.certbot_live_dir()
     discovered = discover_certificates(live_dir)
     managed_domains = {c.domain for c in managed}
+    # The certbot live dir is host-level; a lineage already tracked by a
+    # certificate this Domain cannot see is another Domain's — not listed.
+    foreign = {fqdn for (fqdn,) in db.session.query(ManagedCertificate.domain).all()
+               if fqdn not in managed_domains}
+    discovered = [c for c in discovered
+                  if getattr(c, "domain", None) not in foreign]
     return render_template(
         "tls/certificates.html",
         managed=managed, discovered=discovered,
@@ -263,37 +388,127 @@ def certificates_list():
     )
 
 
+def _trackable_lineage(posted_name: str):
+    """Resolve a host-level certbot lineage to track, SERVER-SIDE (security
+    review 2026-11-25). Returns ``(CertInfo, existing_row_or_None, None)`` or
+    ``(None, None, reason)``.
+
+    Rule: tracking a lineage that FlexEdge did not issue for the active
+    Domain is SUPER ADMIN ONLY. A lineage issued through FlexEdge's own
+    Let's Encrypt flow already has its ManagedCertificate row (domain_id set
+    at request time) — that row is the ownership record; nothing to track.
+    The per-Domain FQDN allowlist is NOT an authority here (Domain Admins
+    edit it themselves).
+
+    The posted ``lineage_path`` is ignored: the lineage is looked up by name
+    in the certbot live dir's own listing, its real path must be a direct
+    child of that dir, the posted name must be the certificate's CN / a SAN
+    (certbot's ``-NNNN`` suffix tolerated). Never two rows on one lineage:
+    a lineage already referenced by ANY ManagedCertificate row is refused,
+    except that the Super Admin may claim a no-Domain legacy row for the
+    active Domain (that row is returned to be re-stamped)."""
+    import os
+    import re as _re
+    from shared import paths as _paths
+    from webapp.auth_roles import is_super_admin
+    from webapp.letsencrypt_allowlist import normalize_fqdn
+    from webapp.tls_deployer import lineage_rows
+
+    active = _active_domain()
+    name = (posted_name or "").strip()
+    if active is None or not name:
+        return None, None, "Certificate not found."
+    if not is_super_admin():
+        return None, None, ("Ask a Super Admin to track certificates created outside "
+                            "FlexEdge.")
+    live_dir = current_app.config.get("CERTBOT_LIVE_DIR") or _paths.certbot_live_dir()
+    entry = next((c for c in discover_certificates(live_dir) if c.domain == name), None)
+    if entry is None:
+        return None, None, "Certificate not found."
+    real = os.path.realpath(entry.lineage_path)
+    if os.path.dirname(real) != os.path.realpath(live_dir):
+        return None, None, "Certificate not found."
+    names = {normalize_fqdn(n) for n in [entry.subject_cn, *(entry.san_domains or [])] if n}
+    base = _re.sub(r"-\d{4}$", "", name)
+    if not names or (normalize_fqdn(name) not in names and normalize_fqdn(base) not in names):
+        return None, None, (f"{name} is not a name of the certificate in that lineage "
+                            f"(CN / SAN) — refused.")
+    rows = {r.id: r for r in lineage_rows(real)}
+    for r in ManagedCertificate.query.filter_by(domain=entry.domain).all():
+        rows[r.id] = r
+    rows = list(rows.values())
+    if not rows:
+        return entry, None, None
+    if len(rows) == 1 and rows[0].domain_id is None:
+        return entry, rows[0], None                     # legacy row: claimed
+    if any(r.domain_id == active.id for r in rows):
+        return None, None, f"Certificate for {entry.domain} is already tracked."
+    return None, None, (f"{entry.domain} is already tracked by another Domain — "
+                        f"not tracked twice.")
+
+
 @tls_bp.route("/certificates/track", methods=["POST"])
 @admin_required
 def certificates_track():
-    domain = request.form["domain"]
-    lineage = request.form["lineage_path"]
-    if ManagedCertificate.query.filter_by(domain=domain).first():
-        flash(f"Certificate for {domain} is already tracked.", "info")
-    else:
-        fullchain = Path(lineage) / "fullchain.pem"
-        cert = ManagedCertificate(
-            domain=domain, certbot_lineage=lineage,
-            last_cert_hash=file_sha256(str(fullchain)) if fullchain.exists() else "",
-            last_checked_at=datetime.now(timezone.utc),
-        )
-        db.session.add(cert)
+    posted = (request.form.get("domain") or "").strip()
+    entry, existing, refusal = _trackable_lineage(posted)
+    if entry is None:
+        _log_activity("certificate", "track", "refused", posted, refusal)
+        flash(refusal, "danger")
+        return redirect(url_for("tls.certificates_list"))
+    lineage = entry.lineage_path                      # never the posted path
+    fullchain = Path(lineage) / "fullchain.pem"
+    active = _active_domain()
+    if existing is not None:
+        # A Super Admin claims a legacy no-Domain row for the active Domain.
+        existing.domain_id = active.id
+        existing.certbot_lineage = lineage
         db.session.commit()
-        _log_activity("certificate", "track", "ok", domain, f"lineage={lineage}")
-        flash(f"Now tracking certificate for {domain}.", "success")
+        _log_activity("certificate", "track.claim", "ok", entry.domain,
+                      f"lineage={lineage} row={existing.id}")
+        flash(f"{entry.domain} is now tracked in this Domain.", "success")
+        return redirect(url_for("tls.certificates_list"))
+    cert = ManagedCertificate(
+        domain=entry.domain, certbot_lineage=lineage,
+        last_cert_hash=file_sha256(str(fullchain)) if fullchain.exists() else "",
+        last_checked_at=datetime.now(timezone.utc),
+        # The Super Admin's tracking assigns the row to the active Domain.
+        domain_id=active.id,
+    )
+    db.session.add(cert)
+    db.session.commit()
+    _log_activity("certificate", "track", "ok", entry.domain, f"lineage={lineage}")
+    flash(f"Now tracking certificate for {entry.domain}.", "success")
     return redirect(url_for("tls.certificates_list"))
 
 
 @tls_bp.route("/certificates/<int:cert_id>/untrack", methods=["POST"])
 @admin_required
 def certificates_untrack(cert_id):
-    cert = db.session.get(ManagedCertificate, cert_id)
-    if cert:
-        domain = cert.domain
-        db.session.delete(cert)
-        db.session.commit()
-        _log_activity("certificate", "untrack", "ok", domain)
-        flash(f"Stopped tracking {domain}.", "warning")
+    cert = _cert_in_domain(cert_id)
+    if cert is None:
+        flash("Certificate not found.", "danger")
+        return redirect(url_for("tls.certificates_list"))
+    active = _active_domain()
+    # Deleting the certificate cascades to every deployment of it. Never
+    # take another Domain's deployments (or its certificate) along: report.
+    foreign = [d for d in cert.deployments if d.domain_id != active.id]
+    owned_elsewhere = cert.domain_id is not None and cert.domain_id != active.id
+    if owned_elsewhere or foreign:
+        _log_activity("certificate", "untrack", "refused", cert.domain,
+                      f"owned_elsewhere={owned_elsewhere} "
+                      f"deployments_elsewhere={len(foreign)}")
+        flash(f"{cert.domain} is still used outside this Domain "
+              f"({len(foreign)} deployment(s) in other Domains"
+              f"{', owned by another Domain' if owned_elsewhere else ''}) "
+              f"— it was not untracked. Remove those deployments first, "
+              f"from their own Domain.", "danger")
+        return redirect(url_for("tls.certificates_list"))
+    domain = cert.domain
+    db.session.delete(cert)
+    db.session.commit()
+    _log_activity("certificate", "untrack", "ok", domain)
+    flash(f"Stopped tracking {domain}.", "warning")
     return redirect(url_for("tls.certificates_list"))
 
 
@@ -362,6 +577,15 @@ def certificates_import_pfx():
     # operator must untrack the LE cert first to keep the LE lineage
     # at /config/letsencrypt/live/<fqdn>/ clean.
     existing = ManagedCertificate.query.filter_by(domain=cert_domain).first()
+    # Sweep 2026-11-25: a re-import overwrites the row AND the PEM files on
+    # disk — only for a certificate of the active Domain (a no-Domain legacy
+    # row: Super Admin only). Checked before anything is written.
+    if existing is not None and not _cert_owned_here(existing):
+        _log_activity("certificate", "import_pfx", "refused", cert_domain,
+                      "certificate of another Domain")
+        flash(f"A certificate for {cert_domain} already exists and is not this "
+              f"Domain's — pick a different domain override.", "danger")
+        return redirect(url_for("tls.certificates_import_pfx"))
     if existing is not None and existing.challenge_type in ("http01", "dns01_manual"):
         flash(
             f"A Let's Encrypt certificate for {cert_domain} is already "
@@ -433,12 +657,32 @@ def certificates_import_pfx():
 @tls_bp.route("/deploy", methods=["GET", "POST"])
 @admin_required
 def deploy_form():
+    domain = _active_domain()
     if request.method == "POST":
+        # Sweep 2026-11-25: the certificate must be one this Domain may
+        # deploy; the posted tenant_id / api_key_id are IGNORED — the pair is
+        # the active Domain's bound one; the engine must be one of the active
+        # Domain's engines (cached `engines` section). The new deployment is
+        # stamped with the Domain — it used to be left with none.
+        cert = _cert_in_domain(request.form.get("certificate_id"))
+        if cert is None or not _cert_deployable(cert):
+            flash("Certificate not found.", "danger")
+            return redirect(url_for("tls.deploy_form"))
+        ak = getattr(domain, "api_key", None)
+        if ak is None or not ak.is_active or ak.tenant is None:
+            flash("The active Domain has no active API key.", "danger")
+            return redirect(url_for("tls.deploy_form"))
+        engine_name = (request.form.get("engine_name") or "").strip()
+        refusal = _engine_refusal(domain, engine_name)
+        if refusal:
+            flash(refusal, "danger")
+            return redirect(url_for("tls.deploy_form"))
         dep = TLSDeployment(
-            certificate_id=int(request.form["certificate_id"]),
-            tenant_id=int(request.form["tenant_id"]),
-            api_key_id=int(request.form["api_key_id"]),
-            engine_name=request.form["engine_name"],
+            certificate_id=cert.id,
+            tenant_id=ak.tenant_id,
+            api_key_id=ak.id,
+            domain_id=domain.id,
+            engine_name=engine_name,
             service_name=request.form["service_name"],
             public_ipv4=request.form["public_ipv4"],
             private_ipv4=request.form["private_ipv4"],
@@ -457,11 +701,14 @@ def deploy_form():
     # would hide every never-deployed-here cert and produce an empty
     # dropdown (chicken-and-egg). Show every tracked cert; the actual
     # TLSDeployment row gets stamped with the active Domain on submit.
-    certificates = (ManagedCertificate.query
-                    .order_by(ManagedCertificate.domain.asc()).all())
+    # Sweep 2026-11-25: "every tracked cert" leaked other Domains' FQDNs
+    # and let a Domain deploy another Domain's private key. Only the
+    # certificates this Domain may deploy are offered.
+    certificates = [c for c in (ManagedCertificate.query
+                                .order_by(ManagedCertificate.domain.asc()).all())
+                    if _cert_deployable(c)]
     # Domain-Scoping: only the active Domain's bound Tenant in the
     # picker. Operator never sees another Domain's Tenant here.
-    domain = getattr(g, "domain", None)
     bound_tenant_id = (domain.api_key.tenant_id
                        if domain is not None and domain.api_key is not None
                        else None)
@@ -477,7 +724,7 @@ def deploy_form():
 @tls_bp.route("/deploy/<int:deployment_id>/execute", methods=["GET", "POST"])
 @admin_required
 def deploy_execute(deployment_id):
-    dep = db.session.get(TLSDeployment, deployment_id)
+    dep = _deployment_in_domain(deployment_id)
     if not dep:
         flash("Deployment not found.", "danger")
         return redirect(url_for("tls.dashboard"))
@@ -626,6 +873,8 @@ def deploy_execute(deployment_id):
 def deploy_status(deployment_id):
     """JSON poll target for the TLS deploy watcher card."""
     from webapp import tls_deploy_jobs
+    if _deployment_in_domain(deployment_id) is None:
+        return jsonify({"state": "missing"}), 404
     scan_id = (request.args.get("id") or "").strip()
     user_email = (session.get("user") or {}).get("email", "")
     status = tls_deploy_jobs.get_status(scan_id, user_email=user_email)
@@ -637,13 +886,15 @@ def deploy_status(deployment_id):
 @tls_bp.route("/deploy/<int:deployment_id>/delete", methods=["POST"])
 @admin_required
 def deploy_delete(deployment_id):
-    dep = db.session.get(TLSDeployment, deployment_id)
-    if dep:
-        name = dep.service_name
-        db.session.delete(dep)
-        db.session.commit()
-        _log_activity("deploy", "delete", "ok", name)
-        flash("Deployment removed.", "warning")
+    dep = _deployment_in_domain(deployment_id)
+    if dep is None:
+        flash("Deployment not found.", "danger")
+        return redirect(url_for("tls.dashboard"))
+    name = dep.service_name
+    db.session.delete(dep)
+    db.session.commit()
+    _log_activity("deploy", "delete", "ok", name)
+    flash("Deployment removed.", "warning")
     return redirect(url_for("tls.dashboard"))
 
 
@@ -652,18 +903,23 @@ def deploy_delete(deployment_id):
 @tls_bp.route("/api/tenants/<int:tenant_id>/api-keys")
 @admin_required
 def api_tenant_keys(tenant_id):
-    keys = ApiKey.query.filter_by(tenant_id=tenant_id, is_active=True).all()
-    return jsonify([{"id": k.id, "name": k.name} for k in keys])
+    # Only the active Domain's bound key — never the other keys of the
+    # tenant (other Domains' SMC credentials), sweep 2026-11-25.
+    domain = _active_domain()
+    ak = getattr(domain, "api_key", None) if domain is not None else None
+    if ak is None or not ak.is_active or ak.tenant_id != tenant_id:
+        return jsonify([])
+    return jsonify([{"id": ak.id, "name": ak.name}])
 
 
 @tls_bp.route("/api/tenants/<int:tenant_id>/api-keys/<int:key_id>/engines")
 @admin_required
 def api_tenant_engines(tenant_id, key_id):
-    tenant = db.session.get(Tenant, tenant_id)
-    key = db.session.get(ApiKey, key_id)
-    if not tenant or not key:
+    pair = _active_key_pair(tenant_id, key_id)
+    if pair is None:
         return jsonify({"error": "Not found"}), 404
-    cfg = _smc_cfg_from_tenant(tenant, key)
+    tenant, key = pair
+    cfg = _cascade_cfg(tenant, key)
     try:
         # Phase 0 cross-feature reuse: hit the shared ``engines`` cache
         # populated by /engines/clusters. Same SMC server / same active
@@ -692,11 +948,11 @@ def api_tenant_engines_debug(tenant_id, key_id):
     """Diagnostic: return all engines with per-source attribution so we can
     see exactly which discovery stage saw each engine (generic / subclass /
     raw REST). Useful when an engine is expected but not appearing."""
-    tenant = db.session.get(Tenant, tenant_id)
-    key = db.session.get(ApiKey, key_id)
-    if not tenant or not key:
+    pair = _active_key_pair(tenant_id, key_id)
+    if pair is None:
         return jsonify({"error": "Not found"}), 404
-    cfg = _smc_cfg_from_tenant(tenant, key)
+    tenant, key = pair
+    cfg = _cascade_cfg(tenant, key)
     try:
         with smc_session(cfg):
             engines = list_engines(debug=True)
@@ -713,11 +969,11 @@ def api_tenant_engines_debug(tenant_id, key_id):
 @tls_bp.route("/api/tenants/<int:tenant_id>/api-keys/<int:key_id>/engines/<engine_name>/tls")
 @admin_required
 def api_engine_tls(tenant_id, key_id, engine_name):
-    tenant = db.session.get(Tenant, tenant_id)
-    key = db.session.get(ApiKey, key_id)
-    if not tenant or not key:
+    pair = _active_key_pair(tenant_id, key_id)
+    if pair is None:
         return jsonify({"error": "Not found"}), 404
-    cfg = _smc_cfg_from_tenant(tenant, key)
+    tenant, key = pair
+    cfg = _cascade_cfg(tenant, key)
     try:
         with smc_session(cfg):
             creds = get_engine_tls_credentials(engine_name)
@@ -730,11 +986,11 @@ def api_engine_tls(tenant_id, key_id, engine_name):
               methods=["POST"])
 @admin_required
 def api_remove_engine_tls(tenant_id, key_id, engine_name, cred_name):
-    tenant = db.session.get(Tenant, tenant_id)
-    key = db.session.get(ApiKey, key_id)
-    if not tenant or not key:
+    pair = _active_key_pair(tenant_id, key_id)
+    if pair is None:
         return jsonify({"error": "Not found"}), 404
-    cfg = _smc_cfg_from_tenant(tenant, key)
+    tenant, key = pair
+    cfg = _cascade_cfg(tenant, key)
     try:
         with smc_session(cfg):
             remove_tls_from_engine(engine_name, cred_name)

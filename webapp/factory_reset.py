@@ -48,7 +48,7 @@ from shared.paths import env_path
 from webapp.models import (
     ApiKey, Domain, DhcpActivityLog, DhcpDeployment, DhcpEngineCredential,
     DhcpEngineSshAccess, DhcpReservation, DhcpScope,
-    EngineScanHost, EngineScanRecord, EngineSginfoCollection,
+    EmailOtpChallenge, EngineScanHost, EngineScanRecord, EngineSginfoCollection,
     EngineTerminalSession, FeatureBypassSetting, ManagedCertificate,
     OptimizationSubmission, PendingChange, PlatformLog,
     SmcObject, SwitchAsset, SwitchCredential, Tenant, TLSActivityLog,
@@ -240,6 +240,8 @@ _WIPE_ORDER: list[tuple[str, type[db.Model]]] = [
     ("dhcp_activity_logs", DhcpActivityLog),
     ("tls_activity_logs", TLSActivityLog),
     ("platform_logs", PlatformLog),
+    # Pending e-mail codes of local accounts
+    ("email_otp_challenges", EmailOtpChallenge),
     # Identity / scope chain — parents come last
     ("user_domain_access", UserDomainAccess),  # special-cased: skip super-admin rows
     ("domains", Domain),

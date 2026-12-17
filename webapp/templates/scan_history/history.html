@@ -193,6 +193,10 @@
     <i class="bi bi-funnel"></i> Retention rule
   </div>
   <div class="card-body py-3">
+    {% if not is_super_admin %}
+    <p class="small text-muted mb-2">The retention rule applies to every Domain — only a Super Admin changes it
+      (current: {{ settings.mode }} = {{ settings.value }}).</p>
+    {% else %}
     <form method="post" action="{{ url_for('scan_history.admin_settings') }}"
           class="row g-2 align-items-end small">
       <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
@@ -216,6 +220,7 @@
         when someone visits this page; use the button below to force a run now.
       </div>
     </form>
+    {% endif %}
     <form method="post" action="{{ url_for('scan_history.admin_sweep') }}" class="mt-2">
       <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
       <button type="submit" class="btn btn-sm btn-outline-warning">

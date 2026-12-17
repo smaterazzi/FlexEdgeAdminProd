@@ -29,22 +29,32 @@
                 </div>
                 <div class="card-body">
                     <p class="text-muted small mb-3">
-                        Enter the Azure AD email of the person you want to invite.
+                        Enter the email of the person you want to invite.
                         They will be granted <strong>Operator</strong> rights on the
-                        chosen Domain. They can sign in with Azure AD as usual; their
-                        display name will be filled in on first login.
+                        chosen Domain.
                     </p>
 
                     <form method="POST">
                         <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
 
                         <div class="mb-3">
-                            <label for="email" class="form-label">Azure AD email</label>
+                            <label for="email" class="form-label">Email</label>
                             <input type="email" class="form-control bg-dark border-secondary text-light"
                                    id="email" name="email" required
                                    value="{{ form_values.email if form_values else '' }}"
                                    placeholder="user@company.com">
                         </div>
+
+                        {% if local_auth_enabled() %}
+                        <div class="mb-3">
+                            <label for="auth_source" class="form-label">Signs in with</label>
+                            <select class="form-select bg-dark border-secondary text-light" id="auth_source" name="auth_source">
+                                <option value="entra">Microsoft (Azure AD)</option>
+                                <option value="local" {% if form_values and form_values.auth_source == 'local' %}selected{% endif %}>E-mail + password + code (local account)</option>
+                            </select>
+                            <div class="form-text">Used for a new user only; an existing user keeps their method.</div>
+                        </div>
+                        {% endif %}
 
                         <div class="mb-3">
                             <label class="form-label">Domain</label>

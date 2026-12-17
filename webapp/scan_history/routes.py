@@ -58,6 +58,11 @@ def profile_required_admin(f):
         if "active_domain" not in session:
             flash("Select an SMC domain to continue.", "warning")
             return redirect(url_for("select_domain"))
+        # Audit S5: the admin role alone says nothing about WHICH Domain.
+        from webapp.auth_roles import active_domain_access_guard
+        blocked = active_domain_access_guard()
+        if blocked is not None:
+            return blocked
         return f(*args, **kwargs)
     return decorated
 
@@ -273,6 +278,14 @@ def admin_sweep():
 @scan_history_bp.route("/admin/settings", methods=["POST"])
 @profile_required_admin
 def admin_settings():
+    # Sweep 2026-11-25: the retention rule is ONE platform setting that the
+    # sweep applies to every Domain's history — a Super Admin decision (a
+    # Domain Admin could set "keep 1" and have other Domains' scans swept).
+    from webapp.auth_roles import is_super_admin
+    if not is_super_admin():
+        flash("The retention rule applies to every Domain — only a Super Admin "
+              "can change it.", "danger")
+        return redirect(url_for("scan_history.history"))
     mode = (request.form.get("mode") or "").strip().lower()
     raw_val = request.form.get("value") or "0"
     try:

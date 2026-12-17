@@ -274,6 +274,12 @@ register_feature("switches", "Switch assets")
 init_auth(app)
 app.register_blueprint(auth_bp)
 
+# Local accounts: e-mail + password + e-mailed code (off until a Super Admin
+# turns it on at /admin/local-auth).
+from webapp.local_auth import local_auth_bp, local_auth_admin_bp
+app.register_blueprint(local_auth_bp)
+app.register_blueprint(local_auth_admin_bp)
+
 # V3 dev-auth bypass (audit, 2026-05-29) — boot-time visibility.
 # When the bypass is active, every authenticated request synthesises a
 # session for the configured email instead of going through Entra ID.
@@ -419,14 +425,19 @@ def get_user_cfg() -> dict:
     profile = session.get("active_profile")
     if not profile:
         raise ValueError("No SMC profile selected. Please choose a profile first.")
-    return {
+    from webapp.domain_scope import bind_cfg_to_active_domain
+    # Security review 2026-11-25: with an active Domain, server / key / SMC
+    # admin-domain come from g.domain — the object the route authorised —
+    # not from session["active_domain"]; the session value is only the
+    # JSON-fallback path.
+    return bind_cfg_to_active_domain({
         "smc_url":      profile["smc_url"],
         "api_key":      user_manager.active_api_key_plaintext(profile),
         "verify_ssl":   profile.get("verify_ssl", False),
         "timeout":      profile.get("timeout", 120),
         "domain":       session.get("active_domain"),
         "retry_on_busy": True,
-    }
+    })
 
 
 @app.before_request
@@ -951,6 +962,14 @@ def select_domain():
     if "active_profile" not in session:
         flash("Select a profile first.", "warning")
         return redirect(url_for("select_profile"))
+    if getattr(g, "domain", None) is not None:
+        # Security review 2026-11-25: a profile that resolves to a Domain row
+        # pins its SMC admin-domain (Multi-Domain Revamp). This legacy page
+        # must not move such a session onto another SMC domain — switch
+        # Domains with the topbar selector instead.
+        flash("The SMC domain is set by the active Domain — use the Domain "
+              "selector to change it.", "info")
+        return redirect(url_for("index"))
 
     profile = session["active_profile"]
     domains = []
@@ -1272,6 +1291,7 @@ def api_quick_search():
         ("Admin / Domains",           "/admin/domains",             "bi-diagram-3"),
         ("Admin / API keys",          "/admin/api-keys",            "bi-key-fill"),
         ("Admin / Users",             "/admin/users",               "bi-people"),
+        ("Admin / Local accounts",    "/admin/local-auth",          "bi-envelope-check"),
         ("Admin / Backup",            "/admin/backup",              "bi-archive"),
         ("Admin / Log settings",      "/admin/log-settings",        "bi-funnel"),
         ("Admin / Cache settings",    "/admin/cache-settings",      "bi-database-gear"),
@@ -1433,17 +1453,21 @@ def _migration_project_for_domain(project_id, *, mutating: bool = False):
           so the operator can decide whether to claim it explicitly
           later. Surfaces as "Legacy (no Domain)" badge in the list.
     """
-    project = project_manager.get_project(project_id)
-    if not project:
-        flash("Project not found.", "danger")
-        return redirect(url_for("migration_projects"))
+    import re as _re
+    from webapp.domain_scope import domain_id_visible
 
+    # Sweep 2026-11-25: same rule as every other Domain-scoped row
+    # (webapp/domain_scope.py) — fail closed with no active Domain, another
+    # Domain's project reads as "not found" (it used to say "belongs to a
+    # different Domain"), a legacy manifest with no Domain is Super Admin
+    # only (view + claim). A malformed id never reaches the filesystem.
+    project = None
+    if isinstance(project_id, str) and _re.fullmatch(r"[A-Za-z0-9_-]{1,128}", project_id):
+        project = project_manager.get_project(project_id)
     active_did = getattr(getattr(g, "domain", None), "id", None)
-    proj_did = project.get("domain_id")
-
-    if proj_did is not None and active_did is not None and proj_did != active_did:
-        flash("This migration project belongs to a different Domain. "
-              "Switch Domains via the topbar to access it.", "danger")
+    proj_did = project.get("domain_id") if project else None
+    if not project or not domain_id_visible(proj_did):
+        flash("Project not found.", "danger")
         return redirect(url_for("migration_projects"))
 
     if proj_did is None and mutating and active_did is not None:
@@ -1464,11 +1488,14 @@ def migration_projects():
 
     Projects whose ``domain_id`` doesn't match the active Domain are
     hidden — operators only see their own Domain's work. Legacy
-    manifests (no ``domain_id`` field) are surfaced for everyone with
-    a "no Domain" badge so they can be claimed or cleaned up.
+    manifests (no ``domain_id`` field) are surfaced to a Super Admin only
+    (sweep 2026-11-25) with a "no Domain" badge, to be claimed or cleaned.
     """
+    from webapp.domain_scope import domain_id_visible
     active_did = getattr(getattr(g, "domain", None), "id", None)
-    projects = project_manager.list_projects(domain_id=active_did)
+    projects = ([] if active_did is None else
+                [p for p in project_manager.list_projects(domain_id=active_did)
+                 if domain_id_visible(p.get("domain_id"))])
     return render_template("migration/projects.html", projects=projects)
 
 
@@ -1635,19 +1662,27 @@ def migration_dhcp_map(project_id):
 
     if request.method == "POST":
         new_mappings = {}
+        rejected = 0
         for srv in fg_servers:
             field = f"map_{srv['id']}"
             value = request.form.get(field, "").strip()
             if not value or value == "skip":
                 new_mappings[str(srv["id"])] = "skip"
             else:
-                # Coerce scope_id to int; reject unknown
-                try:
-                    new_mappings[str(srv["id"])] = int(value)
-                except ValueError:
+                # Only a scope of the project's (= the active) Domain may be
+                # a target; anything else is stored as "skip" and reported.
+                from webapp.dhcp_readiness import scope_in_domain
+                picked = scope_in_domain(value, project.get("domain_id"))
+                if picked is None:
                     new_mappings[str(srv["id"])] = "skip"
+                    rejected += 1
+                else:
+                    new_mappings[str(srv["id"])] = picked.id
         target["dhcp_mappings"] = new_mappings
         project_manager.update_project(project_id, {"target": target})
+        if rejected:
+            flash(f"{rejected} mapping(s) pointed at a scope that is not in this Domain "
+                  f"and were set to skip.", "warning")
         flash(
             f"DHCP mapping saved ({sum(1 for v in new_mappings.values() if v != 'skip')} "
             f"of {len(fg_servers)} FG scopes mapped).",
@@ -1672,7 +1707,13 @@ def migration_dhcp_map(project_id):
     # Legacy fallback: pre-C1 project files might still carry plaintext.
     if tenant is None and target.get("smc_url") and target.get("api_key"):
         tenant = find_tenant_for_target(target)
-    scope_options = list_scope_options(tenant) if tenant else []
+    # Sweep 2026-11-25: only the project's Domain's scopes are offered (the
+    # tenant is shared by every Domain on that SMC — the POST already
+    # accepted only these). A legacy, still unclaimed project → the active
+    # Domain's; no Domain → nothing.
+    scope_domain_id = project.get("domain_id") or getattr(
+        getattr(g, "domain", None), "id", None)
+    scope_options = list_scope_options(tenant, scope_domain_id) if tenant else []
     saved_mappings = (target.get("dhcp_mappings") or {})
 
     return render_template(
@@ -1717,7 +1758,10 @@ def migration_dedup(project_id):
             return redirect(url_for("select_profile"))
         try:
             import dedup_engine
-            dedup = dedup_engine.run_dedup(parsed, cfg, target_dict=target)
+            dedup = dedup_engine.run_dedup(
+                parsed, cfg, target_dict=target,
+                # a legacy project not yet claimed is viewed from the active Domain
+                domain_id=project.get("domain_id") or getattr(getattr(g, "domain", None), "id", None))
             project_manager.save_dedup_results(project_id, dedup)
             project_manager.update_project(project_id, {"status": "validated"})
             flash("Deduplication analysis complete.", "success")
@@ -2145,6 +2189,7 @@ def migration_import(project_id):
                 from migration_dhcp_writer import import_dhcp_reservations
                 dhcp_result = import_dhcp_reservations(
                     parsed, dedup, target, project_id,
+                    domain_id=project.get("domain_id"),
                 )
                 import_log["entries"].extend(dhcp_result.get("entries", []))
                 import_log["dhcp_scopes_processed"]      = dhcp_result.get("scopes_processed", 0)
@@ -2387,7 +2432,7 @@ def migration_delete(project_id):
 # ── Migration API ────────────────────────────────────────────────────────
 
 @app.route("/api/migration/<project_id>/status")
-@login_required
+@domain_admin_required      # was @login_required: any signed-in user (sweep 2026-11-25)
 def api_migration_status(project_id):
     project = _migration_project_for_domain(project_id, mutating=False)
     # The helper returns a Flask redirect on not-found / cross-Domain;
@@ -2399,7 +2444,7 @@ def api_migration_status(project_id):
 
 
 @app.route("/api/migration/<project_id>/import-log")
-@login_required
+@domain_admin_required      # was @login_required: any signed-in user (sweep 2026-11-25)
 def api_migration_import_log(project_id):
     project = _migration_project_for_domain(project_id, mutating=False)
     if not isinstance(project, dict):

@@ -6,7 +6,40 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [2.2.0-dev] - 2026-04-29 → 2026-07-22
 
+### Added — local accounts for people without Azure AD (2026-12-17)
+
+- People outside your Microsoft organisation can **register with e-mail and password**. A 6-digit code sent by e-mail confirms the address at registration, and is asked again at **every sign-in** and to reset a forgotten password.
+- **Off until a Super Admin turns it on** at Admin → Users → **Local accounts**, where the mail server for the codes is set. Registration can be open to anyone, limited to some e-mail domains, or only for people an administrator added or invited.
+- A registered account has **no access until an administrator gives it a Domain**; Super Admins get an e-mail when someone is waiting.
+- Add User and Invite Operator have a **Signs in with** choice. Each account has one method: a Microsoft account can't get a local password, and the other way round. Only a Super Admin changes it.
+- With the feature off, sign-in works as before. The database is upgraded at start; existing users stay on Microsoft.
+
+### Security — every page now keeps to the selected Domain (2026-11-25)
+
+A review of every page that opens a record by its number found several that did not check which Domain the record belongs to. They now all follow one rule: a record of another Domain reads as "not found", nothing is shown with no Domain selected, and records from before the multi-Domain change (no Domain) are visible to a Super Admin only. Highlights:
+
+- **User management**: an administrator could grant themself access to every Domain and edit or deactivate any user. Users are now managed by rank: you change a user in a Domain only when your role there is above theirs; nobody changes their own role, active state or Domains.
+- **Engine SSH credentials**: verify / reset / delete of another Domain's credential is refused; enrolling a node only ever talks to that node's addresses as SMC knows them, never to an address typed in the form.
+- **TLS**: deployments and certificates of another Domain are out of reach; a deployment always uses its own Domain's SMC connection; a certificate can no longer be deployed into another Domain.
+- **Terminal**, **migration projects**, **background job status**, **SSH allow rules** and **TLS / DHCP drop-down lists** now follow the same rule; a check is never done after the change it is meant to protect.
+
+#### Upgrade notes — what changes for legitimate users
+
+- **Tracking an existing certbot certificate** (TLS → Certificates → Track) is **Super Admin only**; it is assigned to the Domain selected at that moment. Certificates requested through FlexEdge's Let's Encrypt pages are unaffected. A certificate still deployed in another Domain cannot be untracked.
+- **New TLS deployments** use the selected Domain's API key whatever the form says, and the engine must be one of that Domain's.
+- **User management**: changing a user's **e-mail** or the global Admin/Viewer **role** is **Super Admin only**; a Domain Admin manages Operators, a Global Admin manages Domain Admins and Operators, of their own Domains only; access a user has in other Domains is left untouched; a deactivated superior stays out of reach. Granting a queue-bypass needs a role above the user's in that Domain.
+- **Engine enrollment**: the node's address must be one SMC lists for it; a **custom NAT connect IP** or an **SSH port other than 22** is **Super Admin only** (and logged).
+- **FEA source IP is now per Domain**: existing installations keep the value in use (taken once from the tenant setting the credentials page used, else the API key's — a WARNING in the log names any Domain where the two differed). Saving it on the credentials page changes only the selected Domain. **Clearing it stays cleared**: rule installs then ask for an address. A new Domain starts with the address typed for its API key.
+- **Changing a Domain's API key or its SMC domain** (Admin → Domains → Edit) is refused while the Domain has open changes (queued, being pushed, in conflict or failed), and **clears the Domain's FEA source IP** (set it again before installing SSH rules). Enrolled credentials and SSH-rule records of that Domain still describe the previous SMC's firewalls.
+- **Records with no Domain** (DHCP scopes, credentials, certificates, migration projects from before the multi-Domain change) are visible to a Super Admin only; the Super Admin's next action on them assigns them to the selected Domain.
+- The **scan-history retention rule** applies to every Domain and is now **Super Admin only**.
+- The admin portal pages (Users, Logs, Optimizer review) need a role in the selected Domain, like the other Domain pages.
+- A queued SSH-rule install whose source IP no longer matches the Domain's is refused at push time; install it again.
+
 ### Security — DHCP scope pages now respect the active Domain (2026-11-25)
+
+- The DHCP, credentials, TLS, Engines and scan-history pages now require an active Domain in which the signed-in user holds a role (or a Super Admin). Before, an account with the legacy admin role passed their gate whatever Domain was selected, or with none selected. With no Domain selected you are sent to the Domain picker. What each role may do inside a Domain is unchanged.
+- The FortiGate DHCP migration can only map, compare against and import into DHCP scopes of the project's own Domain; a mapping to any other scope is stored as "skip" and reported.
 
 - A DHCP scope or reservation that belongs to another Domain now reads as "not found". Before, a user with access to one Domain could open another Domain's scope page (and its leases / reservation forms) by id. With no active Domain selected nothing is shown. Rows from before the multi-Domain change that carry no Domain are visible to a Super Admin only; a Super Admin re-running scope discovery on that firewall assigns them to the active Domain.
 - Scope discovery always writes for the active Domain and never takes over a scope that belongs to another Domain; such a scope is skipped and reported. The Scopes list now shows the result messages of Discover (it showed none before).

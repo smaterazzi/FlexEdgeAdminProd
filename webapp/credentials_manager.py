@@ -71,7 +71,7 @@ from webapp.dhcp_bootstrap import (
 # file, so every name below already exists when this import executes.
 from webapp.dhcp_manager import (
     dhcp_bp, admin_required,
-    _log_activity, _smc_cfg,
+    _log_activity, _smc_cfg, _smc_cfg_dict,
     _check_stale_form_or_response,
     _domain_id_for_form, _active_domain_id, _domain_ids_for_tenant,
     _cred_to_target, _cred_to_payload, _operator_email,
@@ -139,6 +139,238 @@ def _bump_access_refreshed(tenant_id: int, engine_name: str,
     if a:
         a.state_refreshed_at = when
         a.last_seen_in_policy_at = when
+
+
+def _bound_pair():
+    """``(tenant_id, api_key_id, domain_id)`` of the ACTIVE Domain — the only
+    ids a route of this module uses for gates, SMC config, fallbacks and
+    inserts (security review 2026-11-25). The wizard forms still post
+    ``tenant_id`` / ``api_key_id``; they are IGNORED (the stale-form check
+    keeps them as a UX hint only). Raises KeyError with no active Domain /
+    key, which the routes' existing bad-form handling turns into a refusal."""
+    d = getattr(g, "domain", None)
+    ak = getattr(d, "api_key", None) if d is not None else None
+    if d is None or ak is None or not ak.is_active:
+        raise KeyError("no active Domain")
+    return ak.tenant_id, ak.id, d.id
+
+
+def domain_source_ip(domain) -> str:
+    """The FEA source IP of ``domain`` (sweep 2026-11-25: stored PER DOMAIN,
+    ``domains.flexedge_source_ip``). NO runtime fallback to the legacy
+    Tenant / ApiKey columns: the value was copied once (boot migration,
+    Domain creation — models.Domain.initial_source_ip); "" means not set or
+    explicitly cleared, and the rule routes then refuse until one is typed."""
+    if domain is None:
+        return ""
+    return (getattr(domain, "flexedge_source_ip", "") or "").strip()
+
+
+def _cred_in_domain(cred_id):
+    """The DhcpEngineCredential of the active Domain, else None — another
+    Domain's reads as "not found" (sweep 2026-11-25; rule in
+    webapp/domain_scope.py: fail closed, no-Domain rows Super Admin only)."""
+    from webapp.domain_scope import get_in_domain
+    return get_in_domain(DhcpEngineCredential, cred_id)
+
+
+def _engine_refusal(engine_name: str):
+    """None when ``engine_name`` is an engine of the ACTIVE Domain (the shared,
+    cached ``engines`` section, read with the active Domain's SMC config),
+    else the reason. Runs before any SMC write / SSH / DB write that a
+    posted engine name drives (security review 2026-11-25)."""
+    if not engine_name:
+        return "Engine name missing."
+    try:
+        from webapp import domain_objects
+        names = {e.name for e in domain_objects.engines(
+            g.domain, _smc_cfg_dict(g.domain))[0]}
+    except Exception as exc:
+        return f"Could not check the engine against SMC: {exc}"
+    return None if engine_name in names else f"Engine {engine_name!r} not found in this Domain."
+
+
+def _smc_node(engine_name: str, node_index: int):
+    """Inside the SMC session: the SMC node record at ``node_index``, or
+    ``(None, reason)``."""
+    try:
+        nodes = list_cluster_nodes(engine_name)
+    except Exception as exc:
+        return None, f"Could not read the cluster nodes from SMC: {exc}"
+    node = next((n for n in nodes if n.node_index == node_index), None)
+    if node is None:
+        return None, f"Node {node_index} not found on {engine_name}."
+    return node, None
+
+
+def _resolve_node_identity(engine_name: str, node_index: int, posted_node_id: str):
+    """Inside the SMC session: the node at ``node_index`` per SMC
+    (``list_cluster_nodes``) and its SMC ``node_id``. Returns
+    ``(node_id, node, None)`` or ``(None, None, reason)``. The posted node_id
+    must match (or be empty) — the gate and the action then use the
+    SMC-derived pair, never two independent client values."""
+    node, why = _smc_node(engine_name, node_index)
+    if node is None:
+        return None, None, why
+    smc_id = (node.node_id or "").strip()
+    if not smc_id:
+        return None, None, f"Node {node_index} of {engine_name} has no SMC node id — refused."
+    if posted_node_id and posted_node_id != smc_id:
+        return None, None, "The node in the form does not match SMC's — reload the page."
+    return smc_id, node, None
+
+
+SSH_PORT_DEFAULT = 22      # the engines' SSH port; SMC declares no other
+
+
+def _node_address_refusal(node, engine_name: str, hostname: str, override: str,
+                          port: int = SSH_PORT_DEFAULT):
+    """FlexEdge presents the node's root password to the SSH host it dials —
+    so that host must be the node's, per SMC (security review 2026-11-25):
+    ``hostname`` one of the node's interface addresses, ``override`` (when
+    set) one of its contact addresses. A custom override SMC does not list
+    (a NAT exit not modelled in SMC) is allowed for a Super Admin only, and
+    audited. Returns a refusal message or None."""
+    try:
+        port = int(port)
+    except (TypeError, ValueError):
+        return "Invalid SSH port — refused."
+    if port != SSH_PORT_DEFAULT:
+        # The password is presented to whatever listens on that port (e.g. a
+        # forwarded port on a shared NAT address): Super Admin only, audited.
+        from webapp.auth_roles import is_super_admin
+        if not is_super_admin():
+            return (f"SSH port {port} is not the engines' SSH port "
+                    f"({SSH_PORT_DEFAULT}) — only a Super Admin may use another one.")
+        try:
+            from shared.logging import audit
+            audit("dhcp", "credential.ssh_port_custom",
+                  target=f"{engine_name}/node{node.node_index}",
+                  detail=f"port={port} hostname={hostname}")
+        except Exception:
+            pass
+    addrs = {(a.address or "").strip() for a in (node.addresses or [])}
+    if (hostname or "").strip() not in addrs:
+        return (f"{hostname} is not an address of node {node.node_index} of "
+                f"{engine_name} in SMC — refused (nothing sent).")
+    if override:
+        contacts = {(c.get("address") or "").strip()
+                    for a in (node.addresses or [])
+                    for c in (getattr(a, "contact_addresses", None) or [])}
+        if override not in contacts:
+            from webapp.auth_roles import is_super_admin
+            if not is_super_admin():
+                return (f"{override} is not a contact address of node "
+                        f"{node.node_index} of {engine_name} in SMC — only a "
+                        f"Super Admin may use a custom one.")
+            try:
+                from shared.logging import audit
+                audit("dhcp", "credential.connect_override_custom",
+                      target=f"{engine_name}/node{node.node_index}",
+                      detail=f"override={override} hostname={hostname} (not in SMC)")
+            except Exception:
+                pass
+    return None
+
+
+def _norm_smc_url(url: str) -> str:
+    from urllib.parse import urlsplit
+    u = urlsplit((url or "").strip().lower())
+    host = u.hostname or ""
+    port = u.port or (443 if u.scheme == "https" else 80 if u.scheme == "http" else None)
+    return f"{host}:{port}" if host else (url or "").strip().lower().rstrip("/")
+
+
+def _smc_url_of_key(ak) -> str:
+    if ak is None:
+        return ""
+    t = getattr(ak, "tenant", None)
+    return _norm_smc_url(ak.smc_url or (t.smc_url if t is not None else ""))
+
+
+def foreign_owner(model, domain, engine_name, *, node_index=None, node_id=None,
+                  super_admin: bool = False):
+    """THE ownership predicate for engine-SSH rows (security review
+    2026-11-25), used by every route / queue handler that enrolls, applies,
+    force-resets, deletes, installs or removes the SSH rule, and by
+    engines_manager.cluster_forget.
+
+    ``model`` is DhcpEngineCredential (node-level: matched on node_index OR
+    node_id) or DhcpEngineSshAccess (engine-level). Returns the first row of
+    the SAME physical engine owned by someone other than ``domain``, else
+    None. "Same engine" = same engine_name on the same SMC server: the row's
+    tenant_id equals the Domain's tenant, OR the row's tenant_id is NULL
+    (possible match), OR the SMC URL behind the row's Domain / API key
+    equals the Domain's (two Domains can reach one SMC through different
+    Tenant rows / keys). A matching row with NO Domain is a conflict for
+    everyone except a Super Admin (who may claim it for ``domain``)."""
+    from webapp.models import ApiKey
+    ak = getattr(domain, "api_key", None)
+    my_tenant = getattr(ak, "tenant_id", None)
+    my_url = _smc_url_of_key(ak)
+    q = model.query.filter(model.engine_name == engine_name)
+    for row in q.all():
+        if row.domain_id is not None and row.domain_id == domain.id:
+            continue
+        if model is DhcpEngineCredential and (node_index is not None or node_id):
+            if not ((node_index is not None and row.node_index == node_index)
+                    or (node_id and row.node_id == node_id)):
+                continue
+        if row.domain_id is not None and row.domain is not None:
+            other_key = row.domain.api_key
+        else:
+            other_key = db.session.get(ApiKey, row.api_key_id) if row.api_key_id else None
+        same = (row.tenant_id is None or row.tenant_id == my_tenant
+                or (my_url and _smc_url_of_key(other_key) == my_url))
+        if not same:
+            continue
+        if row.domain_id is None and super_admin:
+            continue                                  # claimable legacy row
+        return row
+    return None
+
+
+def _foreign_refusal(model, domain, engine_name, **kw):
+    from webapp.auth_roles import is_super_admin
+    owner = foreign_owner(model, domain, engine_name, super_admin=is_super_admin(), **kw)
+    if owner is None:
+        return None
+    return (f"{engine_name} is also managed from another Domain (or has a legacy "
+            f"record with no Domain) — refused, nothing was changed.")
+
+
+def _credential_row_refusal(tenant_id, domain_id, engine_name, node_id, node_index=None):
+    """Ownership check BEFORE an enrollment rotates a password via SMC
+    (sweep 2026-11-25). The persist step falls back to the legacy
+    UNIQUE(tenant, engine, node) row — and the tenant is shared by every
+    Domain on that SMC — so it used to re-stamp ANOTHER Domain's
+    credential with this Domain and overwrite it. Returns a refusal message
+    or None: no row / a row of this Domain → fine; a legacy row with no
+    Domain → Super Admin only (claimed); another Domain's → refused."""
+    if domain_id is None:
+        return "No active Domain for this form — reload the page."
+    if not node_id:
+        return "Node identifier missing — refused."
+    refused = ("This node's credential record is not available in this Domain "
+               "— nothing was changed (no password rotated).")
+    # THE predicate: another owner of the same node on the same SMC server
+    # (tenant / NULL tenant / SMC URL), legacy no-Domain rows Super Admin only.
+    from webapp.auth_roles import is_super_admin
+    if foreign_owner(DhcpEngineCredential, g.domain, engine_name, node_index=node_index,
+                     node_id=node_id, super_admin=is_super_admin()) is not None:
+        return refused
+    if DhcpEngineCredential.query.filter_by(
+            domain_id=domain_id, engine_name=engine_name, node_id=node_id).first():
+        return None
+    legacy = DhcpEngineCredential.query.filter_by(
+        tenant_id=tenant_id, engine_name=engine_name, node_id=node_id).first()
+    if legacy is None:
+        return None
+    from webapp.auth_roles import is_super_admin
+    if legacy.domain_id is None and is_super_admin():
+        return None
+    return ("This node's credential record is not available in this Domain "
+            "— nothing was changed (no password rotated).")
 
 
 @dhcp_bp.route("/credentials", methods=["GET"])
@@ -218,10 +450,9 @@ def credentials_list():
     for key, access in accesses_by_engine.items():
         # Phase B.3: flexedge_source_ip lives on the ApiKey now (Phase A
         # absorbed it from Tenant). Read via the Domain → ApiKey path.
-        ak = access.domain.api_key if access.domain else None
-        if ak is None:
+        if access.domain is None:
             continue
-        current = (ak.flexedge_source_ip or "").strip()
+        current = domain_source_ip(access.domain)
         installed = (access.fea_source_ip or "").strip()
         if current and installed and current != installed:
             source_drift_by_engine[key] = {
@@ -238,6 +469,7 @@ def credentials_list():
         cache_ttl_hours=CACHE_TTL_HOURS,
         tenants=tenants,
         domain_label=domain_label,
+        domain_source_ip=domain_source_ip(domain_obj),
         domain_smc=domain_smc,
     )
 
@@ -270,7 +502,7 @@ def credentials_refresh():
         return stale
 
     try:
-        tenant_id = int(request.form["tenant_id"])
+        tenant_id = _bound_pair()[0]                # form id ignored (sweep 2026-11-25)
     except (KeyError, ValueError):
         if wants_json:
             return jsonify(ok=False, error="tenant_id missing or invalid"), 400
@@ -286,15 +518,9 @@ def credentials_refresh():
     # Phase B.3-prep: helpers take domain_id. Resolve from the form's
     # tenant_id+api_key_id pair (form still posts the cascade, refactored
     # along with the form during B.3 final cleanup).
-    api_key_id_form = request.form.get("api_key_id")
-    if api_key_id_form:
-        domain_id = _domain_id_for_form(tenant_id, int(api_key_id_form))
-    else:
-        # Fallback: pick any Domain whose api_key belongs to this tenant.
-        d = (Domain.query.join(ApiKey)
-                         .filter(ApiKey.tenant_id == tenant_id)
-                         .order_by(Domain.id).first())
-        domain_id = d.id if d else None
+    # Sweep 2026-11-25: the ACTIVE Domain — the old fallback picked "any
+    # Domain whose API key belongs to this tenant", i.e. possibly another's.
+    domain_id = _bound_pair()[2]
     if domain_id is None:
         msg = (f"No Domain resolved for tenant {tenant_id}. "
                f"Run the multi-domain migration or assign a Domain to this tenant.")
@@ -395,7 +621,13 @@ def credentials_probe_source_ip():
 @dhcp_bp.route("/tenants/<int:tenant_id>/source-ip", methods=["POST"])
 @admin_required
 def tenant_save_source_ip(tenant_id):
-    tenant = db.session.get(Tenant, tenant_id)
+    # Sweep 2026-11-25: only the active Domain's bound Tenant (any tenant id
+    # used to be accepted — another SMC server's default source IP).
+    try:
+        bound_tid = _bound_pair()[0]
+    except KeyError:
+        bound_tid = None
+    tenant = db.session.get(Tenant, tenant_id) if tenant_id == bound_tid else None
     if not tenant:
         flash("Tenant not found.", "danger")
         return redirect(url_for("dhcp.credentials_list"))
@@ -408,11 +640,14 @@ def tenant_save_source_ip(tenant_id):
         except ValueError:
             flash(f"Invalid IP {new_ip!r}.", "danger")
             return redirect(url_for("dhcp.credentials_list"))
-    tenant.flexedge_source_ip = new_ip
+    # Written on the ACTIVE Domain only (a Tenant row is shared by every
+    # Domain on that SMC server — sweep 2026-11-25).
+    g.domain.flexedge_source_ip = new_ip
     db.session.commit()
-    _log_activity("system", "set_source_ip", "ok", tenant.name,
+    _log_activity("system", "set_source_ip", "ok", g.domain.slug,
                   f"flexedge_source_ip={new_ip!r}")
-    flash(f"Saved FEA source IP for {tenant.name}: {new_ip or '(empty)'}", "success")
+    flash(f"Saved FEA source IP for {g.domain.display_name or g.domain.slug}: "
+          f"{new_ip or '(empty)'}", "success")
     return redirect(url_for("dhcp.credentials_list"))
 
 
@@ -428,8 +663,7 @@ def credentials_discover_nodes():
     stale = _check_stale_form_or_response()
     if stale is not None:
         return stale
-    tenant_id = int(request.form["tenant_id"])
-    api_key_id = int(request.form["api_key_id"])
+    tenant_id, api_key_id, _ = _bound_pair()      # form ids ignored (sweep 2026-11-25)
     engine_name = request.form["engine_name"].strip()
     tenant = db.session.get(Tenant, tenant_id)
     api_key = db.session.get(ApiKey, api_key_id)
@@ -441,7 +675,7 @@ def credentials_discover_nodes():
     # hint when the domain default is empty so it's clear an IP is needed
     # before installing. Drift computation below tolerates an empty
     # tenant_src gracefully.
-    domain_id = _domain_id_for_form(tenant_id, api_key_id)
+    domain_id = _bound_pair()[2]
     cfg = _smc_cfg(tenant, api_key)
     try:
         with smc_session(cfg):
@@ -726,7 +960,7 @@ def credentials_discover_nodes():
             for s in rule_sources_live
             if (s.get("address") or "").strip()
         ]
-        tenant_src = (tenant.flexedge_source_ip or "").strip()
+        tenant_src = domain_source_ip(g.domain)
         if not rule_present:
             source_drift_state = "no_rule"
         elif tenant_src and tenant_src in live_source_ips:
@@ -763,7 +997,7 @@ def credentials_discover_nodes():
             "rule_externally_removed": (
                 access_row is not None and policy_name and not rule_present
             ),
-            "tenant_source_ip": tenant.flexedge_source_ip,
+            "tenant_source_ip": domain_source_ip(g.domain),
         })
     except Exception as exc:
         return jsonify({"error": smc_error_detail(exc)}), 500
@@ -816,9 +1050,12 @@ def credentials_rule_install():
     stale = _check_stale_form_or_response()
     if stale is not None:
         return stale
-    tenant_id = int(request.form["tenant_id"])
-    api_key_id = int(request.form["api_key_id"])
+    tenant_id, api_key_id, _ = _bound_pair()      # form ids ignored (sweep 2026-11-25)
     engine_name = request.form["engine_name"].strip()
+    refusal = _engine_refusal(engine_name) or _foreign_refusal(
+        DhcpEngineSshAccess, g.domain, engine_name)
+    if refusal:                                     # before any SMC write
+        return _rule_action_response(False, refusal, level="danger", http=400)
 
     # Multi-IP collection: prefer multi-valued `destination_ip` (browsers
     # send each checked checkbox), fall back to comma-separated CSV.
@@ -852,18 +1089,27 @@ def credentials_rule_install():
     # Use case: node-initiated clusters behind 1:1 NAT where FEA's
     # egress IP as seen by THIS engine differs from the domain default.
     override_ip = (request.form.get("fea_source_ip") or "").strip()
+    domain_default = domain_source_ip(g.domain)
+    is_override = False
     if override_ip:
         from ipaddress import ip_address
         try:
-            ip_address(override_ip)
+            typed = ip_address(override_ip)
         except ValueError:
             return _rule_action_response(
                 False, f"Invalid FEA source IP {override_ip!r}.",
                 level="danger", http=400,
             )
+        # The field is PRE-FILLED with the Domain default: it is an override
+        # only when it differs from it (compared as addresses) or there is
+        # no default (security review 2026-11-25).
+        try:
+            is_override = (not domain_default) or typed != ip_address(domain_default)
+        except ValueError:
+            is_override = True
         source_ip = override_ip
     else:
-        source_ip = (tenant.flexedge_source_ip or "").strip()
+        source_ip = domain_default
     if not source_ip:
         return _rule_action_response(
             False, ("No FEA source IP available. Type one in the "
@@ -871,7 +1117,7 @@ def credentials_rule_install():
                     "in the Source IP card at the top of the page."),
             level="danger", http=400,
         )
-    domain_id = _domain_id_for_form(tenant_id, api_key_id)
+    domain_id = _bound_pair()[2]
 
     # NOTE (2026-05-31): the old source-IP "drift refusal" that lived here
     # was REMOVED. It refused the install whenever the DB-recorded source
@@ -917,6 +1163,8 @@ def credentials_rule_install():
             destination_ips=destination_ips,
             rule_name=rule_name_to_use,
             fea_hostname=request.host or "",
+            source_override=is_override,
+            domain_source_ip=domain_default,
         )
     except Exception as exc:
         _log_activity("ssh", "install_rule", "failed", target_label,
@@ -987,7 +1235,7 @@ def credentials_policy_install():
     if stale is not None:
         return stale
     try:
-        tenant_id = int(request.form["tenant_id"])
+        tenant_id = _bound_pair()[0]                # form id ignored (sweep 2026-11-25)
     except (KeyError, ValueError):
         return _rule_action_response(
             False, "Bad form: tenant_id missing or invalid.",
@@ -1001,7 +1249,7 @@ def credentials_policy_install():
 
     # Phase B.3: tenant_id column being dropped from feature tables.
     # Look up access via Domains belonging to this tenant.
-    _dids = _domain_ids_for_tenant(tenant_id)
+    _dids = [_bound_pair()[2]]                      # the active Domain only
     access = (DhcpEngineSshAccess.query
               .filter(DhcpEngineSshAccess.domain_id.in_(_dids),
                       DhcpEngineSshAccess.engine_name == engine_name)
@@ -1092,7 +1340,7 @@ def _resolve_drift_context(request_form):
     redirect.
     """
     try:
-        tenant_id = int(request_form["tenant_id"])
+        tenant_id = _bound_pair()[0]                # form id ignored (sweep 2026-11-25)
     except (KeyError, ValueError):
         return None, None, None, None, "Bad form: tenant_id missing or invalid."
     engine_name = (request_form.get("engine_name") or "").strip()
@@ -1101,7 +1349,7 @@ def _resolve_drift_context(request_form):
 
     # Phase B.3: tenant_id column being dropped from feature tables.
     # Look up access via Domains belonging to this tenant.
-    _dids = _domain_ids_for_tenant(tenant_id)
+    _dids = [_bound_pair()[2]]                      # the active Domain only
     access = (DhcpEngineSshAccess.query
               .filter(DhcpEngineSshAccess.domain_id.in_(_dids),
                       DhcpEngineSshAccess.engine_name == engine_name)
@@ -1116,10 +1364,10 @@ def _resolve_drift_context(request_form):
     if not domain or not api_key:
         return None, None, None, None, "Domain or ApiKey gone for this access row."
 
-    new_source_ip = (api_key.flexedge_source_ip or "").strip()
+    new_source_ip = domain_source_ip(domain)
     if not new_source_ip:
         return None, None, None, None, (
-            f"API key {api_key.name!r} has no FlexEdge source IP configured. "
+            f"Domain {domain.slug!r} has no FlexEdge source IP configured. "
             f"Set it first in Card 1."
         )
 
@@ -1150,7 +1398,7 @@ def _resolve_override_source_ip(form, domain):
         except ValueError:
             return None
         return override
-    return (domain.api_key.flexedge_source_ip or "").strip()
+    return domain_source_ip(domain)
 
 
 @dhcp_bp.route("/credentials/rule/source/overwrite", methods=["POST"])
@@ -1314,16 +1562,20 @@ def credentials_rule_remove():
     stale = _check_stale_form_or_response()
     if stale is not None:
         return stale
-    tenant_id = int(request.form["tenant_id"])
+    tenant_id = _bound_pair()[0]                    # form id ignored (sweep 2026-11-25)
     engine_name = request.form["engine_name"].strip()
     # Phase B.3: feature tables are domain-scoped; resolve via tenant's domains.
-    _dids = _domain_ids_for_tenant(tenant_id)
+    _dids = [_bound_pair()[2]]                      # the active Domain only
     access = (DhcpEngineSshAccess.query
               .filter(DhcpEngineSshAccess.domain_id.in_(_dids),
                       DhcpEngineSshAccess.engine_name == engine_name)
               .first())
     if not access:
         flash("No managed SSH rule on record for this engine.", "info")
+        return redirect(url_for("dhcp.credentials_list"))
+    refusal = _foreign_refusal(DhcpEngineSshAccess, g.domain, engine_name)
+    if refusal:                                     # before any SMC write
+        flash(refusal, "danger")
         return redirect(url_for("dhcp.credentials_list"))
 
     creds_remaining = (DhcpEngineCredential.query
@@ -1423,8 +1675,7 @@ def credentials_bootstrap():
     stale = _check_stale_form_or_response()
     if stale is not None:
         return stale
-    tenant_id = int(request.form["tenant_id"])
-    api_key_id = int(request.form["api_key_id"])
+    tenant_id, api_key_id, _ = _bound_pair()      # form ids ignored (sweep 2026-11-25)
     engine_name = request.form["engine_name"].strip()
     node_index = int(request.form["node_index"])
     node_id = request.form["node_id"].strip()
@@ -1461,15 +1712,40 @@ def credentials_bootstrap():
     if connect_ip_override:
         target_label += f" (real={hostname})"
     audit = _audit_comment("auto-enrollment", engine_name)
-    domain_id = _domain_id_for_form(tenant_id, api_key_id)
+    domain_id = _bound_pair()[2]
+    def _refused(refusal):
+        _log_activity("ssh", "bootstrap", "refused", target_label, refusal)
+        if wants_json:
+            return jsonify(ok=False, stage="ownership", error=refusal,
+                           node_index=node_index, hostname=hostname), 200
+        flash(refusal, "danger")
+        return redirect(url_for("dhcp.credentials_list"))
+
+    refusal = _engine_refusal(engine_name)
+    if refusal:
+        return _refused(refusal)
 
     try:
         with engine_bootstrap_lock(engine_name):
             with smc_session(cfg):
-                result = enroll_node(
-                    engine_name=engine_name, node_index=node_index,
-                    target=target, audit_comment=audit,
-                )
+                # Identity from SMC, then ownership — BEFORE the rotation.
+                smc_node_id, smc_node, refusal = _resolve_node_identity(
+                    engine_name, node_index, node_id)
+                if refusal is None:
+                    refusal = _node_address_refusal(smc_node, engine_name, hostname,
+                                                    connect_ip_override, ssh_port)
+                if refusal is None:
+                    refusal = _credential_row_refusal(tenant_id, domain_id, engine_name,
+                                                      smc_node_id, node_index)
+                result = None
+                if refusal is None:
+                    node_id = smc_node_id
+                    result = enroll_node(
+                        engine_name=engine_name, node_index=node_index,
+                        target=target, audit_comment=audit,
+                    )
+        if refusal is not None:
+            return _refused(refusal)
         if not result.ok:
             _log_activity("ssh", f"bootstrap_{result.failed_at_stage}",
                           "failed", target_label, result.error)
@@ -1597,7 +1873,7 @@ def credentials_apply():
         return redirect(url_for("dhcp.credentials_list"))
 
     try:
-        tenant_id = int(request.form["tenant_id"])
+        tenant_id = _bound_pair()[0]                # form id ignored (sweep 2026-11-25)
     except (KeyError, ValueError):
         return _err("Bad form: tenant_id missing or invalid.")
     engine_name = (request.form.get("engine_name") or "").strip()
@@ -1618,7 +1894,7 @@ def credentials_apply():
         request.form.get("connect_ip_override", ""))
 
     # Phase B.3: tenant_id is going away on feature tables.
-    _dids = _domain_ids_for_tenant(tenant_id)
+    _dids = [_bound_pair()[2]]                      # the active Domain only
     cred = (DhcpEngineCredential.query
             .filter(DhcpEngineCredential.domain_id.in_(_dids),
                     DhcpEngineCredential.engine_name == engine_name,
@@ -1627,6 +1903,22 @@ def credentials_apply():
     if cred is None:
         return _err(f"No credential on record for {engine_name}/node_id={node_id}. "
                     f"Use Auto-enroll instead.", http=404)
+
+    # Security review 2026-11-25: Apply presents the STORED password to the
+    # posted host — it must be the node's per SMC first.
+    if _engine_refusal(engine_name):
+        return _err(_engine_refusal(engine_name), http=404)
+    try:
+        with smc_session(_smc_cfg(g.domain)):
+            smc_node, refusal = _smc_node(engine_name, cred.node_index)
+            if refusal is None:
+                refusal = _node_address_refusal(smc_node, engine_name, new_hostname,
+                                                new_connect_ip_override, new_port)
+    except Exception as exc:
+        refusal = f"Could not check the node against SMC: {exc}"
+    if refusal:
+        _log_activity("ssh", "apply", "refused", f"{engine_name}/node{cred.node_index}", refusal)
+        return _err(refusal, http=400)
 
     # P1: SSH dial uses override; rule destination stays real IP.
     dial_host = new_connect_ip_override or new_hostname
@@ -1740,8 +2032,7 @@ def credentials_bootstrap_batch():
         flash(msg, "danger" if http >= 400 else "warning")
         return redirect(url_for("dhcp.credentials_list"))
 
-    tenant_id = int(request.form["tenant_id"])
-    api_key_id = int(request.form["api_key_id"])
+    tenant_id, api_key_id, _ = _bound_pair()      # form ids ignored (sweep 2026-11-25)
     engine_name = request.form["engine_name"].strip()
     try:
         node_count = int(request.form.get("node_count", "0"))
@@ -1756,7 +2047,7 @@ def credentials_bootstrap_batch():
         return _err("Tenant or API key not found.", http=404)
     cfg = _smc_cfg(tenant, api_key)
     audit = _audit_comment("auto-enrollment (batch)", engine_name)
-    domain_id = _domain_id_for_form(tenant_id, api_key_id)
+    domain_id = _bound_pair()[2]
 
     # Pre-collect node specs from form (so we don't need form access inside the lock)
     specs: list[dict] = []
@@ -1786,6 +2077,10 @@ def credentials_bootstrap_batch():
     if not specs:
         return _err("No valid node specs in batch.", http=400)
 
+    refusal = _engine_refusal(engine_name)
+    if refusal:
+        return _err(refusal, http=404)
+
     # Per-node structured results — used for both audit log and JSON shape.
     node_results: list[dict] = []
     successes, failures = 0, 0
@@ -1808,6 +2103,23 @@ def credentials_bootstrap_batch():
                         "hostname":   spec["hostname"],
                         "connect_ip_override": spec["connect_ip_override"],
                     }
+                    smc_node_id, smc_node, refusal = _resolve_node_identity(
+                        engine_name, spec["node_index"], spec["node_id"])
+                    if refusal is None:
+                        refusal = _node_address_refusal(
+                            smc_node, engine_name, spec["hostname"],
+                            spec["connect_ip_override"], spec["port"])
+                    if refusal is None:
+                        refusal = _credential_row_refusal(
+                            tenant_id, domain_id, engine_name, smc_node_id,
+                            spec["node_index"])
+                        spec["node_id"] = smc_node_id
+                    if refusal:      # before enroll_node: no password rotated
+                        failures += 1
+                        res_entry.update(ok=False, stage="ownership", error=refusal)
+                        node_results.append(res_entry)
+                        _log_activity("ssh", "bootstrap", "refused", target_label, refusal)
+                        continue
                     try:
                         result = enroll_node(
                             engine_name=engine_name,
@@ -1934,7 +2246,7 @@ def credentials_bootstrap_batch():
 @dhcp_bp.route("/credentials/<int:cred_id>/verify", methods=["POST"])
 @admin_required
 def credentials_verify(cred_id):
-    cred = db.session.get(DhcpEngineCredential, cred_id)
+    cred = _cred_in_domain(cred_id)
     if not cred:
         flash("Credential not found.", "danger")
         return redirect(url_for("dhcp.credentials_list"))
@@ -1970,9 +2282,14 @@ def credentials_force_reset(cred_id):
     of band). Operator-confirmed: a button on the credential row is the
     only trigger.
     """
-    cred = db.session.get(DhcpEngineCredential, cred_id)
+    cred = _cred_in_domain(cred_id)
     if not cred:
         flash("Credential not found.", "danger")
+        return redirect(url_for("dhcp.credentials_list"))
+    refusal = _foreign_refusal(DhcpEngineCredential, g.domain, cred.engine_name,
+                               node_index=cred.node_index, node_id=cred.node_id)
+    if refusal:
+        flash(refusal, "danger")
         return redirect(url_for("dhcp.credentials_list"))
     domain = cred.domain
     if domain is None or domain.api_key is None:
@@ -2046,7 +2363,7 @@ def credentials_force_reset(cred_id):
 @dhcp_bp.route("/credentials/<int:cred_id>/delete", methods=["POST"])
 @admin_required
 def credentials_delete(cred_id):
-    cred = db.session.get(DhcpEngineCredential, cred_id)
+    cred = _cred_in_domain(cred_id)
     if not cred:
         flash("Credential not found.", "danger")
         return redirect(url_for("dhcp.credentials_list"))
@@ -2069,7 +2386,11 @@ def credentials_delete(cred_id):
         access = DhcpEngineSshAccess.query.filter_by(
             domain_id=domain_id, engine_name=engine_name,
         ).first()
-        if access:
+        teardown_refusal = (_foreign_refusal(DhcpEngineSshAccess, g.domain, engine_name)
+                            if access else None)
+        if access and teardown_refusal:
+            flash(f"SSH allow rule kept: {teardown_refusal}", "warning")
+        elif access:
             flash(f"Last credential for {engine_name} removed — tearing down "
                   f"the SSH allow rule {access.rule_name}.", "info")
             _do_rule_teardown(access)

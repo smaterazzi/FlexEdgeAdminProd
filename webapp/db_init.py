@@ -201,6 +201,28 @@ def _migrate_pre_create(db, app):
             log.error("Failed to drop legacy dhcp_engine_credentials: %s", exc)
 
 
+def backfill_domain_source_ips(db) -> int:
+    """Copy each Domain's legacy source IP (tenant first — what the rule
+    install read — then api_key) into domains.flexedge_source_ip. Logs a
+    WARNING naming the Domain when the two legacy columns disagree. Returns
+    the number of Domains updated."""
+    from webapp.models import Domain
+    n = 0
+    for d in Domain.query.all():
+        ip, conflict = Domain.initial_source_ip(d.api_key)
+        if conflict:
+            log.warning("Domain %r: tenant and API-key source IPs differ "
+                        "(tenant %s, api_key %s) — using the tenant value the "
+                        "SSH-rule install used; check it on /dhcp/credentials",
+                        d.slug, d.api_key.tenant.flexedge_source_ip,
+                        d.api_key.flexedge_source_ip)
+        if (d.flexedge_source_ip or "") != ip:
+            d.flexedge_source_ip = ip
+            n += 1
+    db.session.commit()
+    return n
+
+
 def _migrate_post_create(db, app):
     """Run AFTER db.create_all() — handles additive changes that create_all
     won't apply to an EXISTING table (it only creates *missing* tables).
@@ -223,6 +245,41 @@ def _migrate_post_create(db, app):
         except Exception as exc:
             db.session.rollback()
             log.error("Failed to add users.sidebar_section_order: %s", exc)
+
+    # Local accounts (2026-12-17): additive; every existing user is "entra".
+    for name, ddl in (
+        ("auth_source", "VARCHAR(16) NOT NULL DEFAULT 'entra'"),
+        ("local_password_hash", "VARCHAR(255) NOT NULL DEFAULT ''"),
+        ("local_session_version", "INTEGER NOT NULL DEFAULT 0"),
+        ("email_verified_at", "DATETIME"),
+    ):
+        if cols and name not in cols:
+            log.info("Adding users.%s column", name)
+            try:
+                db.session.execute(db.text(f"ALTER TABLE users ADD COLUMN {name} {ddl}"))
+                db.session.commit()
+            except Exception as exc:
+                db.session.rollback()
+                log.error("Failed to add users.%s: %s", name, exc)
+
+    # Add domains.flexedge_source_ip (Domain-scoping sweep 2026-11-25): the
+    # FEA source IP is per Domain. Backfilled ONCE — when the column is
+    # added — with the value that was effectively in use (see
+    # Domain.initial_source_ip), so nothing changes for existing installs.
+    # Idempotent: an existing column is left alone (an operator may have
+    # cleared it on purpose — there is no runtime fallback).
+    cols = _sqlite_columns(db, "domains")
+    if cols and "flexedge_source_ip" not in cols:
+        log.info("Adding domains.flexedge_source_ip column (+ backfill)")
+        try:
+            db.session.execute(db.text(
+                "ALTER TABLE domains ADD COLUMN flexedge_source_ip "
+                "VARCHAR(45) NOT NULL DEFAULT ''"))
+            db.session.commit()
+            backfill_domain_source_ips(db)
+        except Exception as exc:
+            db.session.rollback()
+            log.error("Failed to add domains.flexedge_source_ip: %s", exc)
 
     # Add tenants.flexedge_source_ip if missing (existing tenants tables
     # predate this column).

@@ -1,0 +1,95 @@
+{% extends "base.html" %}
+{% block title %}Local accounts{% endblock %}
+
+{% block content %}
+<div class="filter-bar px-4 py-3">
+    <nav aria-label="breadcrumb">
+        <ol class="breadcrumb mb-0">
+            <li class="breadcrumb-item"><a href="{{ url_for('admin.dashboard') }}">Admin</a></li>
+            <li class="breadcrumb-item"><a href="{{ url_for('admin.users') }}">Users</a></li>
+            <li class="breadcrumb-item active">Local accounts</li>
+        </ol>
+    </nav>
+</div>
+
+<div class="p-4">
+    <div class="row justify-content-center"><div class="col-md-10 col-lg-8">
+    {% with messages = get_flashed_messages(with_categories=true) %}
+    {% for category, message in messages %}
+    <div class="alert alert-{{ category }} mb-3">{{ message }}</div>
+    {% endfor %}
+    {% endwith %}
+
+    <p class="text-muted small">
+        For people without a Microsoft account of your organisation: they sign in with e-mail,
+        password and a code sent by e-mail each time. A registered account has no access until
+        an administrator gives it a Domain.
+    </p>
+
+    <form method="POST">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <div class="card bg-dark border-secondary mb-3">
+            <div class="card-header">Sign-in</div>
+            <div class="card-body">
+                <div class="form-check form-switch mb-2">
+                    <input class="form-check-input" type="checkbox" id="enabled" name="enabled" {% if enabled %}checked{% endif %}>
+                    <label class="form-check-label" for="enabled">Allow sign-in with e-mail and password</label>
+                    <div class="form-text">Turning this off ends every local session at once.</div>
+                </div>
+                <div class="form-check form-switch mb-3">
+                    <input class="form-check-input" type="checkbox" id="self_registration" name="self_registration" {% if self_registration %}checked{% endif %}>
+                    <label class="form-check-label" for="self_registration">Anyone can register</label>
+                    <div class="form-text">Off: only people an administrator added or invited as a local user.</div>
+                </div>
+                <label for="allowed_domains" class="form-label">Limit registration to these e-mail domains</label>
+                <input type="text" class="form-control bg-dark border-secondary text-light" id="allowed_domains"
+                       name="allowed_domains" value="{{ allowed_domains }}" placeholder="partner.com, supplier.it">
+                <div class="form-text">Empty = any. Invited people are not limited.</div>
+            </div>
+        </div>
+
+        <div class="card bg-dark border-secondary mb-3">
+            <div class="card-header">Mail server for the codes</div>
+            <div class="card-body row g-3">
+                <div class="col-md-6">
+                    <label for="host" class="form-label">Host</label>
+                    <input type="text" class="form-control bg-dark border-secondary text-light" id="host" name="host" value="{{ smtp.host or '' }}">
+                </div>
+                <div class="col-md-3">
+                    <label for="port" class="form-label">Port</label>
+                    <input type="number" class="form-control bg-dark border-secondary text-light" id="port" name="port" value="{{ smtp.port or 587 }}">
+                </div>
+                <div class="col-md-3">
+                    <label for="security" class="form-label">Security</label>
+                    <select class="form-select bg-dark border-secondary text-light" id="security" name="security">
+                        {% for v, l in [('starttls', 'STARTTLS'), ('ssl', 'SSL/TLS'), ('plain', 'None (internal relay)')] %}
+                        <option value="{{ v }}" {% if smtp.security == v %}selected{% endif %}>{{ l }}</option>
+                        {% endfor %}
+                    </select>
+                </div>
+                <div class="col-md-6">
+                    <label for="username" class="form-label">User</label>
+                    <input type="text" class="form-control bg-dark border-secondary text-light" id="username" name="username" autocomplete="off" value="{{ smtp.username or '' }}">
+                </div>
+                <div class="col-md-6">
+                    <label for="smtp_password" class="form-label">Password</label>
+                    <input type="password" class="form-control bg-dark border-secondary text-light" id="smtp_password" name="smtp_password" autocomplete="new-password"
+                           placeholder="{% if smtp.password_enc %}saved — leave empty to keep{% endif %}">
+                </div>
+                <div class="col-md-6">
+                    <label for="from_address" class="form-label">Sender address</label>
+                    <input type="email" class="form-control bg-dark border-secondary text-light" id="from_address" name="from_address" value="{{ smtp.from_address or '' }}">
+                </div>
+                <div class="col-md-6">
+                    <label for="from_name" class="form-label">Sender name</label>
+                    <input type="text" class="form-control bg-dark border-secondary text-light" id="from_name" name="from_name" value="{{ smtp.from_name or 'FlexEdgeAdmin' }}">
+                </div>
+            </div>
+        </div>
+        <button type="submit" class="btn btn-primary">Save</button>
+        <button type="submit" name="action" value="test" class="btn btn-outline-secondary" formnovalidate>
+            Send me a test e-mail (saved settings)</button>
+    </form>
+    </div></div>
+</div>
+{% endblock %}

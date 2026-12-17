@@ -1,0 +1,27 @@
+{% extends "auth/card_base.html" %}
+{% block title %}Register{% endblock %}
+{% block card %}
+        <form method="POST" class="text-start">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <label for="email" class="form-label small mb-1">E-mail</label>
+            <input type="email" class="form-control mb-2" id="email" name="email" required
+                   maxlength="254" autocomplete="username" value="{{ form.email or '' }}">
+            <label for="name" class="form-label small mb-1">Name</label>
+            <input type="text" class="form-control mb-2" id="name" name="name" required
+                   maxlength="100" autocomplete="name" value="{{ form.name or '' }}">
+            <label for="password" class="form-label small mb-1">Password</label>
+            <input type="password" class="form-control" id="password" name="password" required
+                   minlength="{{ min_len }}" maxlength="128" autocomplete="new-password">
+            <div class="form-text mb-2">At least {{ min_len }} characters.</div>
+            <label for="confirm" class="form-label small mb-1">Repeat password</label>
+            <input type="password" class="form-control mb-3" id="confirm" name="confirm" required
+                   maxlength="128" autocomplete="new-password">
+            <button type="submit" class="btn btn-primary w-100">Send me a code</button>
+        </form>
+        <p class="text-muted mt-3 mb-0" style="font-size:0.75rem;">
+            {% if local_self_registration() %}After you confirm your e-mail address, an administrator
+            gives you access.{% else %}Only people invited by an administrator can register.{% endif %}
+            If you have a company Microsoft account, use Sign in with Microsoft.
+        </p>
+        <p class="mt-3 mb-0" style="font-size:0.8rem;"><a href="{{ url_for('auth.login') }}">Back to sign in</a></p>
+{% endblock %}

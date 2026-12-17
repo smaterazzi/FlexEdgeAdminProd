@@ -39,7 +39,7 @@ log = logging.getLogger(__name__)
 
 
 def import_dhcp_reservations(parsed_objects, dedup_results, target_dict,
-                             project_id):
+                             project_id, domain_id=None):
     """Stage the DHCP migration to the FlexEdge change-management queue.
 
     Phase E.2 (Q20) — the migration writer no longer calls SMC directly.
@@ -114,7 +114,9 @@ def import_dhcp_reservations(parsed_objects, dedup_results, target_dict,
                 "msg": f"DHCP FG#{fg_id}: {reason} — skipped."})
             continue
 
-        scope = db.session.get(DhcpScope, scope_id)
+        # Only a scope of the project's own Domain (fails closed).
+        from webapp.dhcp_readiness import scope_in_domain
+        scope = scope_in_domain(scope_id, domain_id)
         if not scope:
             out["scopes_skipped"] += 1
             out["entries"].append({"level": "warning",

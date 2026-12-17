@@ -27,17 +27,42 @@ from webapp.smc_tls_client import (
 logger = logging.getLogger(__name__)
 
 
+def deployment_refusal(dep: TLSDeployment) -> str | None:
+    """Why ``dep`` may NOT be executed — None when it may (security review
+    2026-11-25). The SMC connection is built from the deployment's DOMAIN
+    (its bound API key + SMC admin-domain), never from the tenant / API-key
+    ids stored on the row (they came from the deploy form); so the row must
+    have an active Domain with an active key, and any stored pair must agree
+    with that Domain's."""
+    if dep is None:
+        return "deployment not found"
+    d = dep.domain
+    if d is None or not d.is_active:
+        return "the deployment has no active Domain"
+    ak = d.api_key
+    if ak is None or not ak.is_active:
+        return "the Domain's API key is missing or inactive"
+    if dep.api_key_id is not None and dep.api_key_id != ak.id:
+        return "the deployment's API key is not its Domain's"
+    if dep.tenant_id is not None and dep.tenant_id != ak.tenant_id:
+        return "the deployment's tenant is not its Domain's"
+    return None
+
+
 def _smc_cfg_for_deployment(dep: TLSDeployment) -> SMCConfig:
-    """Build an SMCConfig from the deployment's linked Tenant + ApiKey."""
-    tenant = dep.tenant
-    api_key = dep.api_key
+    """SMCConfig from the deployment's Domain: its bound API key (server
+    settings absorbed onto api_keys in Phase A, tenant as fallback) and the
+    Domain's SMC admin-domain. Call deployment_refusal() first."""
+    d = dep.domain
+    ak = d.api_key
+    tenant = ak.tenant
     return SMCConfig(
-        url=tenant.smc_url,
-        api_key=api_key.decrypted_key,
-        domain=tenant.default_domain or "",
-        api_version=tenant.api_version or "",
-        verify_ssl=tenant.verify_ssl,
-        timeout=tenant.timeout,
+        url=ak.smc_url or (tenant.smc_url if tenant is not None else ""),
+        api_key=ak.decrypted_key,
+        domain=d.smc_domain_name or "",
+        api_version=(ak.api_version or (tenant.api_version if tenant is not None else "") or ""),
+        verify_ssl=ak.verify_ssl,
+        timeout=ak.timeout or (tenant.timeout if tenant is not None else 120),
     )
 
 
@@ -180,14 +205,96 @@ def execute_deployment(dep: TLSDeployment, smc_cfg: SMCConfig,
     return result
 
 
+# ── Lineage ownership (Domain-scoping sweep 2026-11-25) ─────────────────
+#
+# A certificate row only names a directory (`certbot_lineage`); the private
+# key deployed is whatever sits there. Before any SMC call, the directory
+# must be a lineage of one of FlexEdge's own certificate stores and must not
+# be another Domain's.
+
+LEGACY_CERTBOT_LIVE_DIR = "/etc/letsencrypt/live"     # pre-LE.2 default
+
+
+def lineage_roots() -> list[str]:
+    """The directories whose direct children are acceptable lineages: the
+    certbot live dir (app config / $CERTBOT_LIVE_DIR), the PFX-import store
+    ($FEA_PFX_DIR) and the pre-LE.2 certbot default."""
+    import os
+    from shared import paths as _paths
+    roots = []
+    try:
+        from flask import current_app, has_app_context
+        if has_app_context() and current_app.config.get("CERTBOT_LIVE_DIR"):
+            roots.append(current_app.config["CERTBOT_LIVE_DIR"])
+    except Exception:
+        pass
+    roots += [_paths.certbot_live_dir(), _paths.pfx_dir(), LEGACY_CERTBOT_LIVE_DIR]
+    return [os.path.realpath(str(r)) for r in roots if r]
+
+
+def lineage_in_store(path: str) -> bool:
+    """True when ``path`` resolves to a direct child of a lineage root."""
+    import os
+    if not path:
+        return False
+    real = os.path.realpath(str(path))
+    return os.path.dirname(real) in lineage_roots()
+
+
+def lineage_rows(path: str, *, exclude_cert_id=None) -> list:
+    """Every ManagedCertificate (any Domain, or none) whose lineage resolves
+    to the same directory as ``path``."""
+    import os
+    real = os.path.realpath(str(path or ""))
+    return [c for c in ManagedCertificate.query.all()
+            if c.id != exclude_cert_id and c.certbot_lineage
+            and os.path.realpath(c.certbot_lineage) == real]
+
+
+def lineage_owner_conflict(path: str, domain_id, *, exclude_cert_id=None):
+    """Another ManagedCertificate on the same lineage that is NOT
+    ``domain_id``'s — another Domain's, or one with no Domain (never two
+    rows of different owners on one lineage) — or None."""
+    for other in lineage_rows(path, exclude_cert_id=exclude_cert_id):
+        if other.domain_id is None or other.domain_id != domain_id:
+            return other
+    return None
+
+
+def lineage_refusal(cert, domain_id) -> str | None:
+    """Why ``cert`` may NOT be deployed for ``domain_id`` — None when it may.
+
+    Rule (applied at push time and by the renewal webhook, so rows tracked
+    before the sweep and stale queue rows are covered too): the certificate
+    is that Domain's or has no Domain (legacy, host-level); its lineage is a
+    direct child of a FlexEdge certificate store; no certificate of another
+    Domain points at the same lineage. The per-Domain FQDN allowlist is NOT
+    applied here — it governs NEW tracking only (webapp/tls_manager.py), so
+    certificates a Domain already tracks keep deploying."""
+    if cert is None:
+        return "certificate not found"
+    if cert.domain_id is not None and cert.domain_id != domain_id:
+        return "the certificate belongs to another Domain"
+    if not lineage_in_store(cert.certbot_lineage):
+        return "the certificate's lineage is outside FlexEdge's certificate stores"
+    if lineage_owner_conflict(cert.certbot_lineage, domain_id,
+                              exclude_cert_id=cert.id) is not None:
+        return "the certificate's lineage is tracked by another Domain"
+    return None
+
+
 def run_deployment(deployment_id: int, action: str = "deploy") -> DeployResult:
     """Execute a deployment by ID; persist the result."""
-    dep = db.session.get(TLSDeployment, deployment_id)
+    dep = db.session.get(TLSDeployment, deployment_id)  # domain-scope: webhook (bearer), cross-Domain by design
     if not dep:
         return DeployResult(error="Deployment not found")
-    cert = db.session.get(ManagedCertificate, dep.certificate_id)
+    cert = db.session.get(ManagedCertificate, dep.certificate_id)  # domain-scope: lineage_refusal below
     if not cert:
         return DeployResult(error="Certificate not found")
+    why = deployment_refusal(dep) or lineage_refusal(cert, dep.domain_id)
+    if why:
+        logger.warning("run_deployment(%s): refused — %s", deployment_id, why)
+        return DeployResult(error=f"Refused: {why}")
 
     smc_cfg = _smc_cfg_for_deployment(dep)
     fullchain = f"{cert.certbot_lineage}/fullchain.pem"

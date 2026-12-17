@@ -37,8 +37,23 @@
                                    id="email" name="email" required
                                    value="{{ user.email if user else '' }}"
                                    placeholder="user@company.com">
-                            <div class="form-text">Must match the Azure AD email for login to work.</div>
+                            <div class="form-text">With Microsoft sign-in it must match the Azure AD email.</div>
                         </div>
+
+                        {% if local_auth_enabled() or (user and user.auth_source == 'local') %}
+                        <div class="mb-3">
+                            <label for="auth_source" class="form-label">Signs in with</label>
+                            <select class="form-select bg-dark border-secondary text-light" id="auth_source" name="auth_source"
+                                    {% if user and not is_super_admin %}disabled title="Only a Super Admin changes the sign-in method"{% endif %}>
+                                <option value="entra">Microsoft (Azure AD)</option>
+                                <option value="local" {% if user and user.auth_source == 'local' %}selected{% endif %}>E-mail + password + code</option>
+                            </select>
+                            <div class="form-text">
+                                {% if user %}Changing the method or the e-mail of a local account ends its sessions; the person registers again.
+                                {% else %}A local user gets an e-mail to choose a password.{% endif %}
+                            </div>
+                        </div>
+                        {% endif %}
 
                         <div class="mb-3">
                             <label for="display_name" class="form-label">Display Name</label>
@@ -50,7 +65,7 @@
 
                         <div class="mb-3">
                             <label for="role" class="form-label">Role</label>
-                            <select class="form-select bg-dark border-secondary text-light" id="role" name="role">
+                            <select class="form-select bg-dark border-secondary text-light" id="role" name="role" {% if not is_super_admin %}disabled title="Only a Super Admin changes the global role"{% endif %}>
                                 <option value="viewer" {% if not user or user.role == 'viewer' %}selected{% endif %}>Viewer</option>
                                 <option value="admin" {% if user and user.role == 'admin' %}selected{% endif %}>Admin</option>
                             </select>

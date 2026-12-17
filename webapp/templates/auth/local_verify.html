@@ -1,0 +1,33 @@
+{% extends "auth/card_base.html" %}
+{% block title %}Enter code{% endblock %}
+{% block card %}
+        <p class="text-start" style="font-size:0.85rem;">
+            {% if purpose == 'login' %}We sent a 6-digit code to <strong>{{ email }}</strong>.
+            {% else %}If <strong>{{ email }}</strong> can be used here, an e-mail with a 6-digit code is on its way.{% endif %}
+            It is valid for 10 minutes.
+        </p>
+        <form method="POST" class="text-start">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <label for="code" class="form-label small mb-1">Code</label>
+            <input type="text" class="form-control text-center mb-3" id="code" name="code" required autofocus
+                   inputmode="numeric" autocomplete="one-time-code" maxlength="12"
+                   style="font-size:1.4rem;letter-spacing:0.4rem;">
+            {% if purpose == 'reset' %}
+            <label for="password" class="form-label small mb-1">New password</label>
+            <input type="password" class="form-control" id="password" name="password" required
+                   minlength="{{ min_len }}" maxlength="128" autocomplete="new-password">
+            <div class="form-text mb-2">At least {{ min_len }} characters.</div>
+            <label for="confirm" class="form-label small mb-1">Repeat password</label>
+            <input type="password" class="form-control mb-3" id="confirm" name="confirm" required
+                   maxlength="128" autocomplete="new-password">
+            {% endif %}
+            <button type="submit" class="btn btn-primary w-100">
+                {{ {'login': 'Sign in', 'register': 'Confirm', 'reset': 'Change password'}[purpose] }}
+            </button>
+        </form>
+        <form method="POST" action="{{ url_for('local_auth.resend') }}" class="mt-2">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <button type="submit" class="btn btn-link btn-sm">Send a new code</button>
+        </form>
+        <p class="mt-3 mb-0" style="font-size:0.8rem;"><a href="{{ url_for('auth.login') }}">Back to sign in</a></p>
+{% endblock %}

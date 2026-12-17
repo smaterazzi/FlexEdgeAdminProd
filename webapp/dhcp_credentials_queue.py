@@ -60,10 +60,17 @@ def enqueue_install_ssh_rule(*, domain, engine_name: str,
                              source_ip: str,
                              destination_ips: list,
                              rule_name: Optional[str] = None,
-                             fea_hostname: str = "") -> PendingChange:
+                             fea_hostname: str = "",
+                             source_override: bool = False,
+                             domain_source_ip: str = "") -> PendingChange:
     payload = {
         "engine_name": engine_name,
         "source_ip": source_ip,
+        # True only when the operator typed a per-engine source IP that
+        # differs from the Domain default (the push re-checks a
+        # non-override source against the Domain's CURRENT one).
+        "source_override": bool(source_override),
+        "domain_source_ip_at_enqueue": domain_source_ip or "",
         "destination_ips": list(destination_ips),
         "rule_name": rule_name or "",
         "fea_hostname": fea_hostname or "",

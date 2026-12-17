@@ -131,6 +131,16 @@ class User(db.Model):
     # feature added after the user last saved) render in their default
     # position at the bottom — never hidden.
     sidebar_section_order = db.Column(db.Text, default="", nullable=False)
+    # How this user signs in (2026-12-17): "entra" (Microsoft) or "local"
+    # (e-mail + password + e-mailed code, webapp/local_auth.py). Exactly one
+    # method per account: a local password never opens a Microsoft account.
+    auth_source = db.Column(db.String(16), default="entra", nullable=False)
+    # Werkzeug scrypt hash; "" = invited but not registered yet.
+    local_password_hash = db.Column(db.String(255), default="", nullable=False)
+    # Bumped on password / sign-in method / e-mail change: ends every open
+    # local session of the user.
+    local_session_version = db.Column(db.Integer, default=0, nullable=False)
+    email_verified_at = db.Column(db.DateTime, nullable=True)
 
     # Relationships
     domain_accesses = db.relationship("UserDomainAccess", back_populates="user", lazy="joined")
@@ -138,6 +148,28 @@ class User(db.Model):
 
     def __repr__(self):
         return f"<User {self.email!r}>"
+
+
+class EmailOtpChallenge(db.Model):
+    """One e-mailed one-time code (webapp/local_auth.py).
+
+    Not Domain-scoped: it exists before any sign-in. The code itself is never
+    stored, only an HMAC keyed with the Flask secret. ``code_hash == ""`` is a
+    decoy (nothing usable was sent) so the pages answer the same whether or
+    not the address has an account. Purged after 48 h.
+    """
+    __tablename__ = "email_otp_challenges"
+
+    id = db.Column(db.String(36), primary_key=True)
+    email = db.Column(db.String(255), nullable=False, index=True)
+    purpose = db.Column(db.String(16), nullable=False)      # register | login | reset
+    code_hash = db.Column(db.String(64), default="", nullable=False)
+    # register: {name, pw_hash}; login: {uid, v}; all: started_at
+    payload_json = db.Column(db.Text, default="{}", nullable=False)
+    attempts = db.Column(db.Integer, default=0, nullable=False)
+    created_at = db.Column(db.DateTime, default=_utcnow, nullable=False, index=True)
+    expires_at = db.Column(db.DateTime, nullable=False)
+    consumed_at = db.Column(db.DateTime, nullable=True)
 
 
 class ApiKey(db.Model):
@@ -209,6 +241,28 @@ class Domain(db.Model):
     display_name = db.Column(db.String(255), nullable=False)
     slug = db.Column(db.String(64), unique=True, nullable=False, index=True)
     is_active = db.Column(db.Boolean, default=True, nullable=False)
+    # FEA source IP used as the source of this Domain's SSH-allow rules
+    # (sweep 2026-11-25: per Domain — a Tenant / ApiKey can back several
+    # Domains). Copied ONCE from the legacy value (initial_source_ip) at
+    # migration time and when the Domain is created; never read back at
+    # runtime: "" means "not set / cleared" and nothing falls back.
+    flexedge_source_ip = db.Column(db.String(45), default="", nullable=False)
+
+    @staticmethod
+    def initial_source_ip(api_key) -> tuple[str, bool]:
+        """The legacy source IP a Domain on ``api_key`` starts with, and
+        whether the two legacy columns disagreed. Precedence = what was
+        effectively IN USE before the sweep: the credentials page showed and
+        saved ``tenants.flexedge_source_ip`` and the SSH-rule install read
+        it; ``api_keys.flexedge_source_ip`` (written only by the API-key
+        form, read by the source Overwrite / Add buttons and the drift
+        badge) is the fallback when the tenant has none."""
+        if api_key is None:
+            return "", False
+        t = getattr(api_key, "tenant", None)
+        t_ip = ((t.flexedge_source_ip if t is not None else "") or "").strip()
+        k_ip = (api_key.flexedge_source_ip or "").strip()
+        return (t_ip or k_ip), bool(t_ip and k_ip and t_ip != k_ip)
     created_at = db.Column(db.DateTime, default=_utcnow, nullable=False)
     updated_at = db.Column(db.DateTime, default=_utcnow, onupdate=_utcnow, nullable=False)
 

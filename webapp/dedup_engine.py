@@ -20,7 +20,7 @@ import logging
 log = logging.getLogger(__name__)
 
 
-def run_dedup(parsed_objects, cfg, target_dict=None):
+def run_dedup(parsed_objects, cfg, target_dict=None, domain_id=None):
     """Run deduplication against the SMC.
 
     Args:
@@ -106,7 +106,7 @@ def run_dedup(parsed_objects, cfg, target_dict=None):
             parsed_objects.get("vpn_tunnels", []),
         ),
         "dhcp_reservations": _dedup_dhcp_reservations(
-            parsed_objects, target_dict or {},
+            parsed_objects, target_dict or {}, domain_id=domain_id,
         ),
     }
 
@@ -407,7 +407,7 @@ def _dedup_nat_hosts(parsed_objects, smc_names, ip_index):
 #  DHCP RESERVATION DEDUP (DB-only, no SMC session)
 # ═══════════════════════════════════════════════════════════════════════════
 
-def _dedup_dhcp_reservations(parsed_objects, target_dict):
+def _dedup_dhcp_reservations(parsed_objects, target_dict, domain_id=None):
     """Per-FG-DHCP-server dedup against the existing ``dhcp_reservations``
     rows on the mapped target scope.
 
@@ -456,7 +456,9 @@ def _dedup_dhcp_reservations(parsed_objects, target_dict):
             results.append(_unmapped_entry(srv, f"invalid mapping value: {target_id_raw!r}"))
             continue
 
-        scope = DhcpScope.query.get(scope_id)
+        # Only a scope of the project's own Domain (fails closed).
+        from webapp.dhcp_readiness import scope_in_domain
+        scope = scope_in_domain(scope_id, domain_id)
         if not scope:
             results.append(_unmapped_entry(srv,
                 f"target scope {scope_id} not found (deleted?)"))

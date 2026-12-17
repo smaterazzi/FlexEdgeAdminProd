@@ -198,23 +198,11 @@ def can_edit_capability(domain, feature: str, *,
     if domain is None:
         return False
     try:
-        from webapp.auth_roles import (
-            is_super_admin, is_global_admin, is_domain_admin,
-        )
-        # is_domain_admin returns True for Super + Global + Domain in
-        # the active domain. If `domain != g.domain` we fall back to a
-        # cross-domain check: Domain Admin only acts on their own
-        # Domain, so we require the requested `domain` to match the
-        # active one.
-        from flask import g, has_request_context
-        active_domain = (getattr(g, "domain", None)
-                         if has_request_context() else None)
-        if is_super_admin() or is_global_admin():
-            return True
-        if is_domain_admin() and active_domain is not None \
-                and active_domain.id == domain.id:
-            return True
-        return False
+        # Security review 2026-11-25: the caller's role in THE `domain`
+        # argument (UserDomainAccess), not in the active Domain — a
+        # per-Domain Global Admin used to pass for every Domain.
+        from webapp.auth_roles import Role, current_user, role_in_domain
+        return role_in_domain(current_user(), domain.id) >= Role.DOMAIN_ADMIN
     except Exception:
         return False
 
@@ -230,12 +218,16 @@ def can_edit_user_bypass(domain, feature: str, *,
     if domain is None:
         return False
     try:
-        from webapp.auth_roles import (
-            is_super_admin, is_global_admin, is_domain_admin,
-        )
-        if is_super_admin() or is_global_admin():
+        # Security review 2026-11-25: resolved from the caller's role in THE
+        # `domain` argument (it used to read the active Domain while the
+        # write targeted another one). Whether the caller may grant it to a
+        # given user (strictly higher rank, never themself) is checked by
+        # the caller with webapp.admin's tier rule.
+        from webapp.auth_roles import Role, current_user, role_in_domain
+        r = role_in_domain(current_user(), domain.id)
+        if r >= Role.GLOBAL_ADMIN:
             return True
-        if is_domain_admin():
+        if r >= Role.DOMAIN_ADMIN:
             return is_capability_enabled(domain, feature)
         return False
     except Exception:

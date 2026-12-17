@@ -609,7 +609,7 @@ def api_pending_count():
     """
     qry = _scope_query().filter(
         PendingChange.scope == "main",
-        PendingChange.state.in_(("queued", "pushing", "conflict", "push_failed")),
+        PendingChange.state.in_(queue_runner.OPEN_CHANGE_STATES),
     )
     return jsonify({"pending_count": qry.count()})
 
@@ -632,7 +632,7 @@ def init_changes_blueprint(app):
                 return {"pending_changes_count": 0}
             qry = _scope_query().filter(
                 PendingChange.scope == "main",
-                PendingChange.state.in_(("queued", "pushing", "conflict", "push_failed")),
+                PendingChange.state.in_(queue_runner.OPEN_CHANGE_STATES),
             )
             return {"pending_changes_count": qry.count()}
         except Exception:

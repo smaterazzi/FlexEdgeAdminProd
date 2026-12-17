@@ -13,7 +13,7 @@ Forcepoint NGFW administration platform with web UI, CLI tools, and a web-based 
 - **Change Queue** — two-phase commit between operator clicks and SMC writes. Drift detector reconciles registered SMC objects against live state. Cross-Domain isolation enforced — see [docs/DomainScopingAudit.md](docs/DomainScopingAudit.md)
 - **CLI Tools** — command-line firewall management, object queries, and connection testing
 - **Encrypted at rest** — API keys stored with Fernet encryption (AES-128-CBC + HMAC-SHA256)
-- **Multi-tenant, multi-Domain** — Microsoft Entra ID (Azure AD) authentication. Operator picks a Domain in the topbar; every list / selector / log / dropdown is strictly scoped to that Domain. See [docs/MultiDomainRevamp.md](docs/MultiDomainRevamp.md)
+- **Multi-tenant, multi-Domain** — Microsoft Entra ID (Azure AD) authentication, plus optional local accounts (e-mail + password + e-mailed code). Operator picks a Domain in the topbar; every list / selector / log / dropdown is strictly scoped to that Domain. See [docs/MultiDomainRevamp.md](docs/MultiDomainRevamp.md)
 - **Docker-ready** — single image with nginx reverse proxy and Let's Encrypt TLS
 
 ## Deployment Options

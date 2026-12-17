@@ -191,6 +191,11 @@ def login():
     """Show the login page / redirect to Entra ID."""
     if "user" in session:
         return redirect(url_for("index"))
+    # With local accounts on, the operator picks the method on the card; the
+    # Microsoft button comes back with ?method=microsoft.
+    from webapp.local_auth import local_auth_enabled
+    if request.args.get("method") != "microsoft" and local_auth_enabled():
+        return render_template("auth/login.html")
     redirect_uri = url_for("auth.callback", _external=True)
     # `authorize_redirect` fetches the OIDC discovery document from
     # login.microsoftonline.com on every call (Authlib caches nothing
@@ -262,6 +267,16 @@ def callback():
     if current_app.config.get("SETUP_REQUIRED", False):
         return redirect(url_for("admin_setup.setup"))
 
+    # One sign-in method per account: an e-mail registered as a local account
+    # does not open through Microsoft (a Super Admin switches the method).
+    from webapp.local_auth import is_local_account
+    if is_local_account(email):
+        log.warning("Entra ID login refused for local account %s", email)
+        session.clear()
+        flash("This account signs in with e-mail and password, not with "
+              "Microsoft.", "warning")
+        return render_template("auth/login.html")
+
     import user_manager
     profiles = user_manager.get_user_profiles(email)
     if not profiles:
@@ -279,6 +294,11 @@ def callback():
         session.clear()
         return render_template("auth/login.html")
 
+    return land_after_login(email, profiles)
+
+
+def land_after_login(email: str, profiles: list):
+    """Where a signed-in user with >= 1 profile goes (both sign-in methods)."""
     # If user has exactly one profile, pre-select it and skip the picker.
     # After the Multi-Domain Revamp each profile already pins its
     # smc_domain_name, so we set active_domain here too and land the user
@@ -349,8 +369,11 @@ def logout():
     out" page instead of returning here.
     """
     email = session.get("user", {}).get("email", "")
+    is_local = bool(session.get("local_auth"))
     session.clear()
     log.info("User logged out: %s", email)
+    if is_local:                    # no Microsoft session to end
+        return redirect(url_for("auth.logged_out"))
     target = _entra_end_session_url(url_for("auth.logged_out", _external=True))
     if not target:
         # No Azure tenant configured (dev bypass / misconfigured env):
@@ -370,6 +393,7 @@ def logged_out():
     """
     if "user" in session:
         return redirect(url_for("index"))
-    session.clear()
-    flash("You have been signed out.", "info")
+    if "pending" not in request.args:     # else: show the flash already queued
+        session.clear()
+        flash("You have been signed out.", "info")
     return render_template("auth/login.html")
