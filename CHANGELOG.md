@@ -12,6 +12,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - **Off until a Super Admin turns it on** at Admin → Users → **Local accounts**, where the mail server for the codes is set. Registration can be open to anyone, limited to some e-mail domains, or only for people an administrator added or invited.
 - A registered account has **no access until an administrator gives it a Domain**; Super Admins get an e-mail when someone is waiting.
 - Add User and Invite Operator have a **Signs in with** choice. Each account has one method: a Microsoft account can't get a local password, and the other way round. Only a Super Admin changes it.
+- Sign-in limits can't be reset by flooding the server with made-up addresses, and a client reaching the app without the reverse proxy can't fake its IP address (`TRUSTED_PROXIES`, see the deployment guide).
 - With the feature off, sign-in works as before. The database is upgraded at start; existing users stay on Microsoft.
 
 ### Security — every page now keeps to the selected Domain (2026-11-25)

@@ -21,6 +21,7 @@ Flow diagram: docs/flows/local-account-auth.mmd
 
 import hashlib
 import hmac
+import ipaddress
 import json
 import logging
 import os
@@ -29,7 +30,7 @@ import secrets
 import threading
 import time
 import uuid
-from collections import deque
+from collections import OrderedDict, deque
 from datetime import datetime, timedelta, timezone
 
 from flask import (
@@ -168,8 +169,11 @@ def _audit(action: str, email: str, *, status="ok", detail="") -> None:
 # ── Throttling (process memory: the app runs one worker, `-w 1`) ─────────
 
 class _Throttle:
-    def __init__(self):
-        self._hits: dict = {}
+    """Sliding-window counters. At ``max_keys`` the least recently hit key
+    goes — never all of them, or a flood would reset every limit."""
+    def __init__(self, max_keys: int):
+        self._hits: OrderedDict = OrderedDict()
+        self._max = max_keys
         self._lock = threading.Lock()
 
     def _recent(self, key, window):
@@ -186,24 +190,64 @@ class _Throttle:
 
     def add(self, key) -> None:
         with self._lock:
-            if len(self._hits) > 20_000:      # flood guard
-                self._hits.clear()
             self._hits.setdefault(key, deque(maxlen=200)).append(time.monotonic())
+            self._hits.move_to_end(key)
+            if len(self._hits) > self._max:
+                self._hits.popitem(last=False)
 
     def clear(self, key=None) -> None:
         with self._lock:
             self._hits.clear() if key is None else self._hits.pop(key, None)
 
 
-throttle = _Throttle()
+throttle = _Throttle(20_000)
+# The per-address limit must hold even when a flood of made-up addresses / IPs
+# evicts keys above: one counter per keyed-hash bucket, as many keys as
+# buckets, so nothing is ever evicted. Unknown addresses count the same.
+_BUCKETS = 65_536
+address_throttle = _Throttle(_BUCKETS)
 _WINDOW = 15 * 60
 
 
+def _address_bucket(email: str) -> int:
+    key = current_app.secret_key
+    key = key.encode() if isinstance(key, str) else key
+    digest = hmac.new(key, f"addr:{email}".encode(), hashlib.sha256).digest()
+    return int.from_bytes(digest[:8], "big") % _BUCKETS
+
+
+def _trusted_proxy(peer: str) -> bool:
+    """May this peer tell us the client's address? $TRUSTED_PROXIES (CIDRs,
+    comma-separated; "none" = nobody), else loopback / private addresses,
+    where nginx / Traefik sit in every supported deployment."""
+    try:
+        ip = ipaddress.ip_address(peer)
+    except ValueError:
+        return False
+    raw = (os.environ.get("TRUSTED_PROXIES") or "").strip()
+    if not raw:
+        return ip.is_private or ip.is_loopback
+    for cidr in raw.split(","):
+        try:
+            if ip in ipaddress.ip_network(cidr.strip(), strict=False):
+                return True
+        except ValueError:
+            continue                        # "none" / a typo trusts nobody
+    return False
+
+
 def _client_ip() -> str:
-    # Right-most entry = the one OUR reverse proxy added; the ones before it
-    # come from the client and can be forged.
+    """The peer, or — only when the peer is a trusted proxy — the right-most
+    X-Forwarded-For entry (the one that proxy added; earlier ones are the
+    client's own claim)."""
+    peer = request.remote_addr or "?"
+    if not _trusted_proxy(peer):
+        return peer
     fwd = (request.headers.get("X-Forwarded-For") or "").split(",")[-1].strip()
-    return fwd or request.remote_addr or "?"
+    try:
+        return str(ipaddress.ip_address(fwd))
+    except ValueError:
+        return peer
 
 
 def _ip_flooding() -> bool:
@@ -417,9 +461,9 @@ _TOO_MANY = "Too many attempts. Wait a while and try again."
 def login():
     email = normalise_email(request.form.get("email"))
     password = (request.form.get("password") or "")[:PASSWORD_MAX + 1]
-    pair, whole = ("pw", email, _client_ip()), ("pw", email)
+    pair, bucket = ("pw", email, _client_ip()), _address_bucket(email)
     if (_ip_flooding() or throttle.blocked(pair, 5, _WINDOW)
-            or throttle.blocked(whole, 20, _WINDOW)):
+            or address_throttle.blocked(bucket, 20, _WINDOW)):
         flash(_TOO_MANY, "danger")
         return render_template("auth/login.html"), 429
     u = _user(email)
@@ -428,7 +472,7 @@ def login():
     match = check_password_hash(u.local_password_hash if good else _dummy_hash(), password)
     if not (good and match):
         throttle.add(pair)
-        throttle.add(whole)
+        address_throttle.add(bucket)
         _audit("local.login_failed", email or "-", status="error", detail=f"ip={_client_ip()}")
         flash("Wrong e-mail address or password.", "danger")
         return render_template("auth/login.html", email=email), 401

@@ -49,7 +49,7 @@ Optional, off by default. The first administrator always signs in with Azure AD.
 
 **Someone registered on their own:** Super Admins get an e-mail, and Users shows *waiting for access*. Use **Invite Operator** with the same address for Operator access. Ticking a Domain on the user's edit page as Super Admin gives **Domain Admin** access.
 
-Set `PUBLIC_URL` so the invitation link is always right. Keep `FLASK_SECRET_KEY` set: codes and sessions depend on it.
+Set `PUBLIC_URL` so the invitation link is always right. If clients on a private network can reach the app port without the reverse proxy, set `TRUSTED_PROXIES` to the proxy's address, or they can dodge the per-IP limits. Keep `FLASK_SECRET_KEY` set: codes and sessions depend on it.
 
 | Problem | Check |
 | ------- | ----- |

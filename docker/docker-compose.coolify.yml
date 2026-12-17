@@ -83,6 +83,10 @@ services:
 
       # Optional overrides
       - APP_TITLE=${APP_TITLE:-FlexEdgeAdmin}
+      # Public origin used in invitation e-mails and by remote agents
+      - PUBLIC_URL=${PUBLIC_URL:-}
+      # Peers allowed to set X-Forwarded-For (CIDRs); empty = private addresses
+      - TRUSTED_PROXIES=${TRUSTED_PROXIES:-}
       - FLASK_DEBUG=0
       - PORT=8088
 
