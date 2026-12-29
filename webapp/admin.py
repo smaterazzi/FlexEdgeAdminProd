@@ -177,6 +177,53 @@ def _grantable_role(editor, domain_id) -> str:
     return "admin" if r >= Role.GLOBAL_ADMIN else "operator"
 
 
+# Per-Domain roles, lowest first — the order the form's selector lists them.
+DOMAIN_ROLES = (("operator", "Operator"), ("admin", "Domain Admin"),
+                ("global_admin", "Global Admin"))
+DOMAIN_ROLE_LABELS = dict(DOMAIN_ROLES)
+
+
+def _grantable_roles(editor, domain_id) -> list:
+    """The per-Domain roles ``editor`` may GIVE in ``domain_id``: every role
+    for a Super Admin, otherwise only roles strictly below the editor's own
+    there (Global Admin → operator, admin; Domain Admin → operator). Same
+    ceiling as `_grantable_role` — nobody hands out their own tier."""
+    from webapp.auth_roles import _ROLE_BY_NAME, Role, role_in_domain
+    if editor is None or not editor.is_active:
+        return []
+    if editor.is_super_admin:
+        return [k for k, _ in DOMAIN_ROLES]
+    mine = role_in_domain(editor, domain_id)
+    if mine < Role.DOMAIN_ADMIN:
+        return []
+    return [k for k, _ in DOMAIN_ROLES if _ROLE_BY_NAME[k] < mine]
+
+
+def _domain_role_rows(user, domains) -> dict:
+    """Per Domain of the user form: ``{domain_id: {current, current_label,
+    choices [(value, label)], selected, editable}}``. ``editable`` = the
+    editor outranks the user there (the tier rule) and may grant something."""
+    editor = _editor()
+    by_domain = {a.domain_id: a for a in (user.domain_accesses if user is not None else [])}
+    out = {}
+    for d in domains:
+        access = by_domain.get(d.id)
+        current = (access.role or "") if access is not None else ""
+        grantable = _grantable_roles(editor, d.id)
+        if user is None:
+            editable = bool(grantable)
+        else:
+            editable = bool(grantable) and outranks(editor, user, d.id)
+        out[d.id] = {
+            "current": current,
+            "current_label": DOMAIN_ROLE_LABELS.get(current, current or "—"),
+            "choices": [(k, DOMAIN_ROLE_LABELS[k]) for k in grantable],
+            "selected": current if current in grantable else _grantable_role(editor, d.id),
+            "editable": editable,
+        }
+    return out
+
+
 def _user_or_refuse(user_id, *, manage: bool):
     """The User the current admin may see (manage=False) / change as a whole
     (manage=True: outranks them in every Domain), else None with a flash —
@@ -605,7 +652,8 @@ def users():
     m = _manageable_domain_ids()
     items = [u for u in items if _user_visible(u, m)]
     return render_template("admin/users.html", users=items,
-                           visible_domain_ids=m)
+                           visible_domain_ids=m,
+                           domain_role_labels=DOMAIN_ROLE_LABELS)
 
 
 @admin_bp.route("/users/new", methods=["GET", "POST"])
@@ -625,8 +673,9 @@ def user_new():
         db.session.add(user)
         try:
             db.session.flush()  # need user.id for the access rows
-            _update_user_domain_accesses(user, request.form)
+            role_changes = _update_user_domain_accesses(user, request.form)
             db.session.commit()
+            _audit_role_changes(user, role_changes)
             flash(f"User '{user.email}' created.", "success")
             _send_local_invitation(user)
             return redirect(url_for("admin.users"))
@@ -634,8 +683,10 @@ def user_new():
             db.session.rollback()
             flash(_friendly_db_error(e, "create the user"), "danger")
 
+    domains = _form_domains()
     return render_template("admin/user_form.html", user=None,
-                           domains=_form_domains())
+                           domains=domains,
+                           domain_roles=_domain_role_rows(None, domains))
 
 
 @admin_bp.route("/users/<int:id>/edit", methods=["GET", "POST"])
@@ -679,16 +730,19 @@ def user_edit(id):
                 flash("Active flag unchanged: you don't outrank this user in every "
                       "Domain they belong to.", "warning")
         try:
-            _update_user_domain_accesses(user, request.form)
+            role_changes = _update_user_domain_accesses(user, request.form)
             db.session.commit()
+            _audit_role_changes(user, role_changes)
             flash(f"User '{user.email}' updated.", "success")
             return redirect(url_for("admin.users"))
         except Exception as e:
             db.session.rollback()
             flash(_friendly_db_error(e, "update the user"), "danger")
 
+    domains = _form_domains()
     return render_template("admin/user_form.html", user=user,
-                           domains=_form_domains(),
+                           domains=domains,
+                           domain_roles=_domain_role_rows(user, domains),
                            bypass_panel=_bypass_panel_for_user(user))
 
 
@@ -961,8 +1015,14 @@ def _update_user_domain_accesses(user, form):
     Form fields expected:
       * `domain_<id>` checkbox — present if the user should have access.
       * `default_domain_id` radio — the id of the Domain to flag is_default.
+      * `role_<id>` select — the user's role in that Domain (operator /
+        admin / global_admin). Honoured only for a Domain where the editor
+        outranks the user AND for a role the editor may grant
+        (`_grantable_roles`); anything else is ignored — a new access then
+        gets the default (`_grantable_role`), an existing one keeps its role.
 
     Only one domain can be flagged is_default per user (enforced here).
+    Returns the role changes made: ``[(domain, old_role, new_role)]``.
     """
     selected_ids: set[int] = set()
     for key in form.keys():
@@ -991,6 +1051,12 @@ def _update_user_domain_accesses(user, form):
         default_id = None
     existing = {a.domain_id: a for a in user.domain_accesses if a.domain_id in allowed}
 
+    def _posted_role(did):
+        want = (form.get(f"role_{did}") or "").strip().lower()
+        return want if want in _grantable_roles(editor, did) else None
+
+    role_changes = []
+
     # Add newly-checked
     for did in selected_ids - existing.keys():
         domain = db.session.get(Domain, did)
@@ -999,10 +1065,11 @@ def _update_user_domain_accesses(user, form):
         access = UserDomainAccess(
             user_id=user.id,
             domain_id=did,
-            role=_grantable_role(editor, did),
+            role=_posted_role(did) or _grantable_role(editor, did),
             is_default=(did == default_id),
         )
         db.session.add(access)
+        role_changes.append((domain, "", access.role))
 
     # Remove unchecked
     for did in existing.keys() - selected_ids:
@@ -1011,8 +1078,27 @@ def _update_user_domain_accesses(user, form):
     # Update is_default on still-present rows
     for did in selected_ids & existing.keys():
         existing[did].is_default = (did == default_id)
+        want = _posted_role(did)
+        if want and want != (existing[did].role or ""):
+            role_changes.append((existing[did].domain, existing[did].role or "", want))
+            existing[did].role = want
 
     db.session.flush()
+    return role_changes
+
+
+def _audit_role_changes(user, changes) -> None:
+    """One audit row per Domain role given or changed on the user form."""
+    try:
+        from shared.logging import audit
+        for domain, old, new in changes or []:
+            audit("admin", "user.domain_role",
+                  target=user.email,
+                  detail=(f"domain={getattr(domain, 'slug', '?')} "
+                          f"role={old or 'none'}→{new}"),
+                  domain_id=getattr(domain, "id", None))
+    except Exception:                                         # noqa: BLE001
+        pass
 
 
 # ── API Keys ────────────────────────────────────────────────────────────

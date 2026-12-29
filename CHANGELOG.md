@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [2.2.0-dev] - 2026-04-29 → 2026-07-22
 
+### Changed — the role a user has in each Domain is now visible and editable (2026-12-29)
+
+- What a user can do in a Domain (Operator, Domain Admin, Global Admin) was decided silently when the Domain box was ticked, and could not be seen or changed afterwards. The **user form** now has a **Role in Domain** selector on each Domain row, and the **user list** shows the role next to each Domain.
+- The old **Role: Admin / Viewer** dropdown is now labelled **Global role (legacy)**: it does not make someone an admin of a Domain. A user who should open Switches, credentials or other admin pages of a Domain needs **Domain Admin** in that Domain.
+- You can change a role only where your own role is above the user's, and give only roles below your own (a Domain Admin gives Operator; a Global Admin gives Operator or Domain Admin; a Super Admin gives any). Every change is written to the audit log.
+- The **Switches** menu entry is hidden from users who cannot open it (Operators used to see it and get sent back).
+
 ### Added — DHCP Scopes: export the devices of the selected interfaces to Excel (2026-12-29)
 
 - Tick the scopes you want on the DHCP Scopes page and press **Export devices**. You get one Excel file: a first sheet **Interfaces** listing the selected interfaces (subnet, pool, counts, last scans, and a link to each sheet), then **one sheet per interface** with every device known there.

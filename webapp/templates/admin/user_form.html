@@ -64,11 +64,15 @@
                         </div>
 
                         <div class="mb-3">
-                            <label for="role" class="form-label">Role</label>
+                            <label for="role" class="form-label">Global role (legacy)</label>
                             <select class="form-select bg-dark border-secondary text-light" id="role" name="role" {% if not is_super_admin %}disabled title="Only a Super Admin changes the global role"{% endif %}>
                                 <option value="viewer" {% if not user or user.role == 'viewer' %}selected{% endif %}>Viewer</option>
                                 <option value="admin" {% if user and user.role == 'admin' %}selected{% endif %}>Admin</option>
                             </select>
+                            <div class="form-text" style="font-size:0.75rem;">
+                                This does <strong>not</strong> decide what the user can do in a Domain —
+                                that is the <em>Role in Domain</em> column below.
+                            </div>
                         </div>
 
                         <div class="form-check mb-4">
@@ -82,8 +86,8 @@
                             <i class="bi bi-diagram-3"></i> Domain Access
                         </h6>
                         <p class="text-muted mb-3" style="font-size:0.8rem;">
-                            Tick each Domain this user should be able to switch into.
-                            One can be marked <em>default</em> — it's auto-selected on login.
+                            Tick each Domain this user should be able to switch into and pick
+                            their role there. One can be marked <em>default</em> — it's auto-selected on login.
                         </p>
 
                         {# Pre-compute current grants + the existing default. #}
@@ -102,6 +106,7 @@
                                     <tr>
                                         <th style="width:60px;">Access</th>
                                         <th>Domain</th>
+                                        <th style="width:170px;">Role in Domain</th>
                                         <th>SMC server</th>
                                         <th style="width:90px;" class="text-center">Default</th>
                                     </tr>
@@ -122,6 +127,25 @@
                                                 <br><small class="text-muted">slug <code>{{ d.slug }}</code> · SMC <code>{{ d.smc_domain_name }}</code></small>
                                             </label>
                                         </td>
+                                        <td>
+                                            {# The role that counts inside this Domain. A selector only
+                                               where you outrank the user; the server re-checks it. #}
+                                            {% set dr = (domain_roles or {}).get(d.id) %}
+                                            {% if dr and dr.editable %}
+                                            <select class="form-select form-select-sm bg-dark border-secondary text-light"
+                                                    name="role_{{ d.id }}" id="role_{{ d.id }}"
+                                                    aria-label="Role in {{ d.display_name }}">
+                                                {% for value, label in dr.choices %}
+                                                <option value="{{ value }}" {% if value == dr.selected %}selected{% endif %}>{{ label }}</option>
+                                                {% endfor %}
+                                            </select>
+                                            {% elif dr and dr.current %}
+                                            <span class="badge bg-secondary"
+                                                  title="You can change a role only where yours is above it">{{ dr.current_label }}</span>
+                                            {% else %}
+                                            <span class="text-muted">—</span>
+                                            {% endif %}
+                                        </td>
                                         <td style="font-size:0.78rem;">
                                             {% if d.api_key %}{{ d.api_key.smc_url or '—' }}{% else %}—{% endif %}
                                         </td>
@@ -138,6 +162,10 @@
                         </div>
                         <div class="form-text mb-3" style="font-size:0.75rem;">
                             <i class="bi bi-info-circle"></i>
+                            <strong>Operator</strong>: creates and edits, deletions wait for approval.
+                            <strong>Domain Admin</strong>: everything in the Domain, including Switches.
+                            <strong>Global Admin</strong>: also approves deletions and manages the Domain's admins.
+                            You can give only roles below your own. The role applies to ticked Domains.<br>
                             The default radio only takes effect for ticked Domains. Untick to revoke a
                             grant. Feature data tied to the Domain stays in the DB on revoke — the
                             user just loses visibility.

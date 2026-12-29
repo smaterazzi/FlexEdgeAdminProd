@@ -42,8 +42,8 @@
                 <tr>
                     <th>Email</th>
                     <th>Display Name</th>
-                    <th>Role</th>
-                    <th>Domain Access</th>
+                    <th title="Legacy global role. What a user can do in a Domain is the role shown next to each Domain.">Global role</th>
+                    <th>Domain Access (role)</th>
                     <th>Status</th>
                     <th style="width:140px;">Actions</th>
                 </tr>
@@ -60,7 +60,9 @@
                     </td>
                     <td>{{ u.display_name or '—' }}</td>
                     <td>
-                        {% if u.role == 'admin' %}
+                        {% if u.is_super_admin %}
+                        <span class="badge bg-warning text-dark" title="Every Domain, every right">Super Admin</span>
+                        {% elif u.role == 'admin' %}
                         <span class="badge bg-danger">Admin</span>
                         {% else %}
                         <span class="badge bg-info">Viewer</span>
@@ -71,7 +73,7 @@
                         {% if access.domain and (visible_domain_ids is none or access.domain_id in visible_domain_ids) %}
                         <span class="badge {% if access.is_default %}bg-info{% else %}bg-secondary{% endif %} me-1"
                               title="slug: {{ access.domain.slug }}{% if access.is_default %} (default){% endif %}">
-                            {{ access.domain.display_name }}{% if access.is_default %} <i class="bi bi-star-fill" style="font-size:0.65rem;"></i>{% endif %}
+                            {{ access.domain.display_name }} · {{ (domain_role_labels or {}).get(access.role, access.role or '—') }}{% if access.is_default %} <i class="bi bi-star-fill" style="font-size:0.65rem;"></i>{% endif %}
                         </span>
                         {% endif %}
                         {% else %}

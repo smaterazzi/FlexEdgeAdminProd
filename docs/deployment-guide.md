@@ -54,7 +54,7 @@ Optional, off by default. The first administrator always signs in with Azure AD.
 
 **Invite someone:** Users → Invite Operator (or Add User) → *Signs in with: E-mail + password + code*. They get an e-mail with the registration link and have access as soon as they confirm the code.
 
-**Someone registered on their own:** Super Admins get an e-mail, and Users shows *waiting for access*. Use **Invite Operator** with the same address for Operator access. Ticking a Domain on the user's edit page as Super Admin gives **Domain Admin** access.
+**Someone registered on their own:** Super Admins get an e-mail, and Users shows *waiting for access*. Use **Invite Operator** with the same address for Operator access. On the user's edit page, tick the Domain and pick the **Role in Domain** (Operator, Domain Admin or Global Admin). You can give only roles below your own; the *Global role (legacy)* field does not grant anything inside a Domain.
 
 Set `PUBLIC_URL` so the invitation link is always right. If clients on a private network can reach the app port without the reverse proxy, set `TRUSTED_PROXIES` to the proxy's address, or they can dodge the per-IP limits. Keep `FLASK_SECRET_KEY` set: codes and sessions depend on it.
 
