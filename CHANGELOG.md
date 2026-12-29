@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [2.2.0-dev] - 2026-04-29 → 2026-07-22
 
+### Added — Windows installer for the remote agent (2026-12-29, not yet verified on Windows)
+
+- The enrollment-token page has a third box, **Windows**: one line to paste in PowerShell. It downloads and checks the agent, enrolls it, and registers a scheduled task that starts the agent when that user logs on — or when Windows boots, with `AGENT_AT_STARTUP=1` from an administrator PowerShell.
+- On Windows the agent now restarts itself correctly after an automatic update, logs to a file and opens no window.
+- **Nobody has run it on a real Windows machine yet.** The download, enrollment, update and stop paths were run on macOS with PowerShell 7; the scheduled-task step was not. Use Linux or macOS when you can; the first-run checklist is in docs/RemoteAgents.md § Windows.
+- macOS and Linux agents are unchanged. Agents already installed update themselves to the new script as usual.
+
 ### Added — local accounts for people without Azure AD (2026-12-17)
 
 - People outside your Microsoft organisation can **register with e-mail and password**. A 6-digit code sent by e-mail confirms the address at registration, and is asked again at **every sign-in** and to reset a forgotten password.

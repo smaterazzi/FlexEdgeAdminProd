@@ -199,7 +199,7 @@ def _api_view():
     return _dispatch(is_admin=True)
 
 
-for _path in sorted(set(agent_routes.AGENT_GET) | {"/agent/install.sh"}):
+for _path in sorted(set(agent_routes.AGENT_GET) | set(agent_routes.INSTALLERS)):
     agents_machine_bp.add_url_rule(_path, endpoint="get_" + _path.strip("/").replace("/", "_").replace(".", "_"),
                                    view_func=_machine_view, methods=["GET"])
 for _path in agent_routes.AGENT_POST:

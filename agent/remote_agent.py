@@ -33,6 +33,10 @@ CONFIGURATION (environment, or the matching --flags)
                           (default ~/.remote-agent/device)
     AGENT_EXECUTORS       optional "module[:function]" imported at start to
                           register project-specific executors (see EXECUTORS)
+    --env-file PATH       KEY=VALUE lines with the settings above (what the
+                          Windows scheduled task uses); the environment wins
+    --log-file PATH       rotating log file instead of stderr (AGENT_LOG_FILE)
+    AGENT_SUPERVISE       0/1; unset = on under Windows only (see WINDOWS)
 
 SELF-UPDATE
 
@@ -43,6 +47,15 @@ SELF-UPDATE
     header against the download's sha256 and that it compiles, atomically
     replaces this file and re-executes itself. The URL must be on the agent's
     own server origin.
+
+WINDOWS
+
+    os.execv does not replace a process there, so the started process only
+    supervises: it runs the agent as a child and starts it again after a
+    self-update (the child exits 75) or a failure (after 30 s). Task
+    Scheduler therefore always tracks one long-lived process. Installed by
+    agent/install.ps1 (served at /agent/install.ps1). UNVERIFIED on a real
+    Windows machine: written from documentation, exercised on macOS only.
 
 DEVICE BINDING
 
@@ -100,6 +113,7 @@ import hashlib
 import importlib
 import json
 import logging
+import logging.handlers
 import os
 import platform
 import py_compile
@@ -131,6 +145,11 @@ RESULT_RETRIES = 4           # a FINAL result is worth retrying; partials are no
 PARTIAL_EVERY = 0.5          # s between streamed partial posts
 UPDATE_EVERY = 600           # s minimum gap between self-update attempts
 TASK_TIMEOUT = 600           # s default for a task without its own timeout
+RESTART_EXIT = 75            # a supervised agent asks to be started again (new script)
+SUPERVISE_DELAY = 30         # s before the supervisor restarts an agent that failed
+SUPERVISED_ENV = "AGENT_SUPERVISED"
+CREATE_NO_WINDOW = 0x08000000
+LOG_FORMAT = "%(asctime)s %(levelname)s %(message)s"
 
 SCRIPT_PATH = os.path.abspath(__file__)
 KEYCHAIN_SERVICE = "remote-agent"
@@ -2815,6 +2834,8 @@ class Agent:
                 handler.flush()
             except Exception:  # noqa: BLE001
                 pass
+        if os.environ.get(SUPERVISED_ENV) == "1":
+            raise SystemExit(RESTART_EXIT)      # the supervisor starts the new file
         self.execv(sys.executable, [sys.executable, self.script_path, *sys.argv[1:]])
 
     # --- tasks ----------------------------------------------------------
@@ -2923,11 +2944,176 @@ class Agent:
 
 
 # ===============================
+# 🪟 ENV FILE · LOG FILE · SUPERVISOR
+# ===============================
+
+def load_env_file(path) -> int:
+    """KEY=VALUE lines into os.environ; a variable already set wins. Lets a
+    service definition that cannot source a shell file (Windows Task
+    Scheduler) carry the settings. Accepts what install.sh writes too: an
+    optional `export `, one pair of surrounding quotes."""
+    count = 0
+    with open(path, "r", encoding="utf-8-sig") as f:
+        for line in f:
+            line = line.strip()
+            if line.startswith("export "):
+                line = line[7:].lstrip()
+            key, sep, value = line.partition("=")
+            key = key.strip()
+            if not sep or line.startswith("#") or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
+                continue
+            value = value.strip()
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+                value = value[1:-1]
+            os.environ.setdefault(key, value)
+            count += 1
+    return count
+
+
+def setup_logging(verbose=False, log_file=None, max_bytes=5 * 2 ** 20, backups=3):
+    """stderr, or a rotating file (a pythonw / service process has no stderr)."""
+    level = logging.DEBUG if verbose else logging.INFO
+    if log_file:
+        try:
+            os.makedirs(os.path.dirname(os.path.abspath(log_file)), exist_ok=True)
+            handler = logging.handlers.RotatingFileHandler(
+                log_file, maxBytes=max_bytes, backupCount=backups, encoding="utf-8")
+            handler.setFormatter(logging.Formatter(LOG_FORMAT))
+            root = logging.getLogger()
+            root.setLevel(level)
+            root.addHandler(handler)
+            return
+        except OSError as exc:
+            print(f"cannot write the log file {log_file}: {exc}", file=sys.stderr)
+    logging.basicConfig(level=level, format=LOG_FORMAT)
+
+
+def should_supervise(once=False, enroll_only=False) -> bool:
+    """On Windows os.execv does not replace the process: it starts a new one
+    and the old one exits, so after a self-update the agent would no longer
+    be the process Task Scheduler started (and would be started twice). There
+    the started process only supervises: it runs the agent as a child and
+    starts it again after an update (RESTART_EXIT) or a failure.
+    AGENT_SUPERVISE=1/0 forces it on / off on any platform."""
+    if once or enroll_only or os.environ.get(SUPERVISED_ENV) == "1":
+        return False
+    pinned, value = env_bool("AGENT_SUPERVISE")
+    return value if pinned else sys.platform == "win32"
+
+
+def _console_python() -> str:
+    """python.exe next to pythonw.exe: the child needs a console (a hidden
+    one) so that the programs IT starts (reg, ssh) do not each open a window."""
+    exe = sys.executable
+    if os.path.basename(exe).lower() == "pythonw.exe":
+        sibling = os.path.join(os.path.dirname(exe), "python.exe")
+        if os.path.isfile(sibling):
+            return sibling
+    return exe
+
+
+def _spawn_child(cmd, env, flags) -> int:
+    """Runs the child to its end. 0 when the supervisor itself was asked to
+    stop (SIGTERM is passed on to the child; Ctrl+C reaches it directly):
+    the child finishes its task and is not started again."""
+    proc = subprocess.Popen(cmd, env=env, creationflags=flags)
+    asked_to_stop = []
+
+    def _forward(signum, frame):
+        asked_to_stop.append(signum)
+        proc.terminate()
+    try:
+        previous = signal.signal(signal.SIGTERM, _forward)
+    except (ValueError, OSError):       # not the main thread
+        previous = None
+    try:
+        while True:
+            try:
+                code = proc.wait()
+                break
+            except KeyboardInterrupt:
+                asked_to_stop.append(signal.SIGINT)
+    finally:
+        if previous is not None:
+            signal.signal(signal.SIGTERM, previous)
+    return 0 if asked_to_stop else code
+
+
+def _drop_enrollment(argv, env):
+    """A token is single-use: after the first start the key is stored."""
+    env.pop("AGENT_ENROLL_TOKEN", None)
+    out, skip = [], False
+    for arg in argv:
+        if skip:
+            skip = False
+        elif arg == "--enroll":
+            skip = True
+        elif not arg.startswith("--enroll="):
+            out.append(arg)
+    return out
+
+
+def supervise(argv, spawn=None, sleep=None, max_starts=None) -> int:
+    """Runs the agent as a child until it stops on its own (exit 0)."""
+    spawn, sleep = spawn or _spawn_child, sleep or time.sleep
+    env = dict(os.environ)
+    env[SUPERVISED_ENV] = "1"
+    argv = list(argv)
+    flags = CREATE_NO_WINDOW if sys.platform == "win32" and sys.stderr is None else 0
+    starts = 0
+    while True:
+        starts += 1
+        LOG.info("supervisor: starting the agent (start %d)", starts)
+        try:
+            code = spawn([_console_python(), SCRIPT_PATH, *argv], env, flags)
+        except OSError as exc:
+            LOG.error("supervisor: cannot start the agent: %s", exc)
+            code = 1
+        if code == 0:
+            LOG.info("supervisor: the agent stopped; exiting")
+            return 0
+        if starts == 1:
+            argv = _drop_enrollment(argv, env)
+        if max_starts is not None and starts >= max_starts:
+            return code
+        if code == RESTART_EXIT:
+            LOG.info("supervisor: the agent updated itself; starting the new script")
+        else:
+            LOG.warning("supervisor: the agent exited with %s; starting it again in %ds",
+                        code, SUPERVISE_DELAY)
+            sleep(SUPERVISE_DELAY)
+
+
+def _supervisor_log(log_file):
+    """Its own file: two processes cannot rotate one log on Windows."""
+    if not log_file:
+        return None
+    root, ext = os.path.splitext(log_file)
+    return f"{root}-supervisor{ext or '.log'}"
+
+
+# ===============================
 # 🚪 ENTRY POINT
 # ===============================
 
 def main(argv=None, session=None, runner=None, configure_logging=True) -> int:
-    parser = argparse.ArgumentParser(description="Outbound-only remote agent")
+    argv = list(sys.argv[1:] if argv is None else argv)
+    # --env-file first: the options below take their defaults from the environment.
+    pre = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    pre.add_argument("--env-file")
+    env_file = pre.parse_known_args(argv)[0].env_file
+    if env_file:
+        try:
+            load_env_file(env_file)
+        except OSError as exc:
+            print(f"cannot read --env-file {env_file}: {exc}", file=sys.stderr)
+            return 2
+    parser = argparse.ArgumentParser(description="Outbound-only remote agent", allow_abbrev=False)
+    parser.add_argument("--env-file", metavar="PATH",
+                        help="KEY=VALUE settings (AGENT_SERVER_URL, AGENT_NAME, …); the "
+                             "real environment wins")
+    parser.add_argument("--log-file", metavar="PATH", default=os.environ.get("AGENT_LOG_FILE"),
+                        help="log to this file (rotated) instead of stderr")
     parser.add_argument("--url", default=os.environ.get("AGENT_SERVER_URL"))
     parser.add_argument("--key", default=os.environ.get("AGENT_KEY"))
     parser.add_argument("--enroll", default=os.environ.get("AGENT_ENROLL_TOKEN"), metavar="TOKEN",
@@ -2941,10 +3127,13 @@ def main(argv=None, session=None, runner=None, configure_logging=True) -> int:
     parser.add_argument("--device-file", default=os.environ.get("AGENT_DEVICE_FILE")
                         or DEFAULT_DEVICE_FILE)
     parser.add_argument("-v", "--verbose", action="store_true")
-    args = parser.parse_args(list(sys.argv[1:] if argv is None else argv))
+    args = parser.parse_args(argv)
+    # (an injected session = a test driving main() in-process: never supervise)
+    supervising = session is None and should_supervise(args.once, args.enroll_only)
     if configure_logging:
-        logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
-                            format="%(asctime)s %(levelname)s %(message)s")
+        setup_logging(args.verbose, _supervisor_log(args.log_file) if supervising else args.log_file)
+    if supervising:
+        return supervise(argv)
     name = args.name or _slug(socket.gethostname().split(".")[0])
     if args.url and not args.key and not args.enroll:
         args.key = load_key(name, runner)

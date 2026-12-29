@@ -592,7 +592,7 @@ the customer's side. Four things the deployment must provide:
 4. **`/agent/*` reachable without authentication.** These routes authenticate
    the *machine* (`X-Agent-Key` + `X-Agent-Device`) and are deliberately
    outside the session + CSRF layer. `POST /agent/enroll`, `GET /agent/script`,
-   `/agent/version`, `/agent/install.sh` are public by design (the agent file
+   `/agent/version`, `/agent/install.sh`, `/agent/install.ps1` are public by design (the agent file
    is open source; the enrollment token is the credential). Any auth
    middleware or WAF rule in front of FlexEdge must let `/agent/*` through.
 

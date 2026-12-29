@@ -1,0 +1,179 @@
+# Remote agent installer for Windows (PowerShell 5.1 or later). Served,
+# rendered, by GET /agent/install.ps1:
+#
+#   [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+#   $env:AGENT_SERVER_URL='https://SERVER'; $env:AGENT_ENROLL_TOKEN='et_...'; $env:AGENT_NAME='win-a'
+#   irm 'https://SERVER/agent/install.ps1' | iex
+#
+# UNVERIFIED on a real Windows machine: written from documentation. The
+# download / verify / settings / enrollment steps were run with PowerShell 7
+# on macOS; the scheduled-task and file-permission steps were not.
+#
+# Environment:
+#   AGENT_SERVER_URL     server base URL (default: the server that served this file)
+#   AGENT_ENROLL_TOKEN   the ONE-TIME enrollment token (valid 15 min, single use).
+#                        Redeemed on this machine; the key goes into
+#                        %USERPROFILE%\.remote-agent\key-<name>, never into
+#                        agent.env or the scheduled task.
+#   AGENT_NAME           agent label (default: the computer name)
+#   AGENT_HOME           install dir (default %USERPROFILE%\remote-agent)
+#   AGENT_AT_STARTUP     1 = start when Windows boots, with nobody logged on
+#                        (needs an elevated PowerShell). Default: start when
+#                        this user logs on.
+#   AGENT_EXECUTORS      optional "module[:setup]" with project executors
+#
+# Zero dependencies beyond Python 3.9+. The installer downloads the agent
+# script (checking X-Agent-Script-Version against its sha256), writes
+# agent.env, enrolls, then registers a scheduled task that keeps the agent
+# running. Re-running it updates the script and the task: it is idempotent.
+#
+# Everything runs inside one script block: a truncated download does not
+# parse, so it never executes half an install. Errors are thrown, never
+# `exit` (that would close the PowerShell window this was pasted into).
+
+& {
+    $ErrorActionPreference = 'Stop'
+    $DefaultServerUrl = @@AGENT_SERVER_URL@@
+    $DefaultName = @@AGENT_NAME@@
+    $DefaultToken = @@AGENT_ENROLL_TOKEN@@
+
+    function Say($Message) { Write-Host "remote-agent: $Message" }
+    function Pick($First, $Second) { if ($First) { $First } else { $Second } }
+    # Native programs: Windows PowerShell 5.1 turns their stderr into
+    # terminating errors under 'Stop'. The caller checks $LASTEXITCODE.
+    function Native([scriptblock]$Block) { $ErrorActionPreference = 'Continue'; & $Block }
+
+    $OnWindows = ($PSVersionTable.PSVersion.Major -lt 6) -or $IsWindows
+    $Server = (Pick $env:AGENT_SERVER_URL $DefaultServerUrl).TrimEnd('/')
+    $Token = Pick $env:AGENT_ENROLL_TOKEN $DefaultToken
+    $Name = Pick (Pick $env:AGENT_NAME $DefaultName) ([Environment]::MachineName)
+    if (-not $Server) { throw 'remote-agent: AGENT_SERVER_URL is required' }
+    if (-not $Token) { throw 'remote-agent: AGENT_ENROLL_TOKEN is required (Admin > Agents > New agent)' }
+    $Slug = ($Name -replace '[^A-Za-z0-9_-]+', '-').Trim('-')
+    if ($Slug.Length -gt 40) { $Slug = $Slug.Substring(0, 40) }
+    if (-not $Slug) { $Slug = 'agent' }
+    $TaskName = "remote-agent-$Slug"
+    $AtStartup = $OnWindows -and ($env:AGENT_AT_STARTUP -eq '1')
+    if ($OnWindows) {
+        $Identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+        $User = $Identity.Name
+        $Sid = $Identity.User.Value
+        $Elevated = (New-Object Security.Principal.WindowsPrincipal $Identity).IsInRole(
+            [Security.Principal.WindowsBuiltInRole]::Administrator)
+        # Checked before anything else: the token must not be used up by an install that cannot finish.
+        if ($AtStartup -and -not $Elevated) {
+            throw 'remote-agent: AGENT_AT_STARTUP=1 needs PowerShell started with "Run as administrator"'
+        }
+    }
+
+    # 0. Python 3.9+ (the real interpreter path, not the py launcher or a Store alias).
+    $Probe = 'import sys; print(sys.executable) if sys.version_info >= (3, 9) else sys.exit(1)'
+    $Py = $null
+    foreach ($Candidate in @(@{ Exe = 'py'; Args = @('-3') }, @{ Exe = 'python'; Args = @() },
+                             @{ Exe = 'python3'; Args = @() })) {
+        if (-not (Get-Command $Candidate.Exe -ErrorAction SilentlyContinue)) { continue }
+        $CandidateArgs = $Candidate.Args
+        $Found = Native { & $Candidate.Exe @CandidateArgs -c $Probe 2>$null } | Select-Object -Last 1
+        if ($LASTEXITCODE -eq 0 -and $Found -and (Test-Path -LiteralPath "$Found".Trim())) {
+            $Py = "$Found".Trim(); break
+        }
+    }
+    if (-not $Py) { throw 'remote-agent: Python 3.9 or later not found (install it from python.org, then run this again)' }
+
+    $HomeDir = Pick $env:AGENT_HOME (Join-Path $HOME 'remote-agent')
+    $KeyDir = Join-Path $HOME '.remote-agent'
+    New-Item -ItemType Directory -Force -Path $HomeDir, $KeyDir | Out-Null
+    $HomeDir = (Resolve-Path -LiteralPath $HomeDir).Path
+    $Script = Join-Path $HomeDir 'remote_agent.py'
+    $EnvFile = Join-Path $HomeDir 'agent.env'
+    $LogFile = Join-Path $HomeDir 'agent.log'
+
+    # An agent already installed under this name: stop it before replacing its script.
+    if ($OnWindows -and (Get-Command Get-ScheduledTask -ErrorAction SilentlyContinue) -and
+            (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue)) {
+        Say "stopping the running task $TaskName"
+        Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+    }
+
+    # 1. Only this user may read the install dir and the key dir.
+    if ($OnWindows) {
+        foreach ($Dir in @($HomeDir, $KeyDir)) {
+            Native { icacls $Dir /inheritance:r /grant:r "*${Sid}:(OI)(CI)F" /T /Q } | Out-Null
+            if ($LASTEXITCODE -ne 0) { Say "warning: could not restrict access to $Dir (icacls exit $LASTEXITCODE)" }
+        }
+    }
+
+    # 2. The agent script, verified against the server's version header.
+    Say "downloading the agent script from $Server"
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    $Client = New-Object System.Net.WebClient
+    $Bytes = $Client.DownloadData("$Server/agent/script")
+    $Want = "$($Client.ResponseHeaders['X-Agent-Script-Version'])".Trim()
+    $Hash = [Security.Cryptography.SHA256]::Create().ComputeHash($Bytes)
+    $Got = (-join ($Hash | ForEach-Object { $_.ToString('x2') })).Substring(0, 16)
+    if (-not $Want -or $Want -ne $Got) { throw "remote-agent: script version mismatch (header $Want, sha256 $Got)" }
+    $Tmp = "$Script.new"
+    [IO.File]::WriteAllBytes($Tmp, $Bytes)
+    Native { & $Py -m py_compile $Tmp }
+    if ($LASTEXITCODE -ne 0) { Remove-Item -LiteralPath $Tmp -Force; throw 'remote-agent: the downloaded script does not compile' }
+    Move-Item -LiteralPath $Tmp -Destination $Script -Force
+    Say "agent script $Got installed in $HomeDir"
+
+    # 3. agent.env - never holds the key.
+    $Lines = @("AGENT_SERVER_URL=$Server", "AGENT_NAME=$Name")
+    if ($env:AGENT_EXECUTORS) { $Lines += "AGENT_EXECUTORS=$($env:AGENT_EXECUTORS)" }
+    if ($env:AGENT_KEY_FILE) { $Lines += "AGENT_KEY_FILE=$($env:AGENT_KEY_FILE)" }
+    [IO.File]::WriteAllText($EnvFile, (($Lines -join "`n") + "`n"), (New-Object Text.UTF8Encoding $false))
+
+    # 4. Enrol: token -> key, stored by the agent. The token then leaves this session.
+    Say "enrolling $Name at $Server"
+    $env:AGENT_ENROLL_TOKEN = $Token
+    try {
+        Native { & $Py $Script --env-file $EnvFile --enroll-only }
+        $EnrollExit = $LASTEXITCODE
+    } finally {
+        Remove-Item Env:AGENT_ENROLL_TOKEN -ErrorAction SilentlyContinue
+    }
+    if ($EnrollExit -ne 0) { throw 'remote-agent: enrollment failed (expired or used token? ask an admin for a new one)' }
+
+    # 5. A scheduled task that keeps the agent running.
+    $Manual = "& '$Py' '$Script' --env-file '$EnvFile'"
+    if (-not $OnWindows) {
+        Say 'not Windows: no scheduled task (use install.sh for a service). Run it yourself with'
+        Say "  $Manual"
+        Say 'done'
+        return
+    }
+    # pythonw = no console window; the agent then supervises a hidden child.
+    $Runner = Join-Path (Split-Path -Parent $Py) 'pythonw.exe'
+    if (-not (Test-Path -LiteralPath $Runner)) { $Runner = $Py }
+    try {
+        $Action = New-ScheduledTaskAction -Execute $Runner -WorkingDirectory $HomeDir `
+            -Argument ('"{0}" --env-file "{1}" --log-file "{2}"' -f $Script, $EnvFile, $LogFile)
+        if ($AtStartup) {
+            # S4U: runs without a stored password and without anyone logged on.
+            $Trigger = New-ScheduledTaskTrigger -AtStartup
+            $Principal = New-ScheduledTaskPrincipal -UserId $User -LogonType S4U -RunLevel Limited
+        } else {
+            $Trigger = New-ScheduledTaskTrigger -AtLogOn -User $User
+            $Principal = New-ScheduledTaskPrincipal -UserId $User -LogonType Interactive -RunLevel Limited
+        }
+        $Settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
+            -StartWhenAvailable -MultipleInstances IgnoreNew -ExecutionTimeLimit ([TimeSpan]::Zero) `
+            -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
+        Register-ScheduledTask -TaskName $TaskName -Action $Action -Trigger $Trigger -Principal $Principal `
+            -Settings $Settings -Description "Remote agent $Name (outbound-only)" -Force | Out-Null
+        Start-ScheduledTask -TaskName $TaskName
+    } catch {
+        Say "could not set up the scheduled task: $($_.Exception.Message)"
+        Say 'The agent is installed and enrolled. Run this installer again from an elevated PowerShell'
+        Say '(with a new token), or start the agent yourself with'
+        Say "  $Manual"
+        throw 'remote-agent: scheduled task not created'
+    }
+    if ($AtStartup) { $When = 'when Windows starts' } else { $When = "when $User logs on" }
+    Say "scheduled task $TaskName registered and started (runs $When); log: $LogFile"
+    Say "manage: Start-ScheduledTask | Stop-ScheduledTask | Get-ScheduledTaskInfo -TaskName $TaskName"
+    Say "remove: Unregister-ScheduledTask -TaskName $TaskName -Confirm:`$false"
+    Say 'done'
+}

@@ -35,6 +35,16 @@
                 <button class="btn btn-outline-secondary" type="button" onclick="copyField('launch', this)"><i class="bi bi-clipboard"></i> Copy</button>
             </div>
 
+            <label class="form-label small text-muted">Windows — paste in PowerShell on the agent machine (scheduled task, starts when you log on):</label>
+            <div class="input-group mb-1">
+                <textarea class="form-control bg-dark text-light border-secondary font-monospace small" id="launch_windows" rows="4" readonly>{{ launch.launch_windows }}</textarea>
+                <button class="btn btn-outline-secondary" type="button" onclick="copyField('launch_windows', this)"><i class="bi bi-clipboard"></i> Copy</button>
+            </div>
+            <div class="form-text mb-3">
+                To start it when Windows boots, with nobody logged on: run PowerShell as Administrator and put
+                <code>$env:AGENT_AT_STARTUP='1';</code> in front. The Windows installer has not been verified on a real machine yet.
+            </div>
+
             <label class="form-label small text-muted">Development / one-off run (no service, foreground):</label>
             <div class="input-group">
                 <textarea class="form-control bg-dark text-light border-secondary font-monospace small" id="launch_dev" rows="3" readonly>{{ launch.launch_dev }}</textarea>
@@ -45,7 +55,7 @@
 
     <p class="small text-muted">
         The machine needs Python 3.9+ and outbound HTTPS to this server; no inbound port. The agent stores its key in the
-        macOS Keychain (or a <code>0600</code> file) and binds to the hardware it first runs on — the <strong>Rebind</strong>
+        macOS Keychain (or a private file in the user's profile) and binds to the hardware it first runs on — the <strong>Rebind</strong>
         action is for a hardware change, <strong>Revoke</strong> for a lost machine.
     </p>
 

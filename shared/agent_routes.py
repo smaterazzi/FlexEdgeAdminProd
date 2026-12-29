@@ -29,6 +29,7 @@ ROUTES
   GET  /agent/script        the agent file (header X-Agent-Script-Version = sha256[:16])
   GET  /agent/version       {version, size}
   GET  /agent/install.sh    the installer with this server's URL baked in
+  GET  /agent/install.ps1   the same for Windows (PowerShell)
 
   GET  /api/agents                     every agent + presence
   POST /api/agents/new                 {name, display?, tags?}     → {agent, token, launch, expires_in}
@@ -44,6 +45,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import shlex
 import time
 from dataclasses import dataclass, field
@@ -58,7 +60,8 @@ DEVICE_HEADER = "X-Agent-Device"
 SCRIPT_VERSION_HEADER = "X-Agent-Script-Version"
 TASK_WAIT_MAX = 600      # s ceiling for /api/agents/task {"wait"}
 
-PUBLIC_GET = ("/agent/script", "/agent/version", "/agent/install.sh")
+PUBLIC_GET = ("/agent/script", "/agent/version", "/agent/install.sh", "/agent/install.ps1")
+INSTALLERS = {"/agent/install.sh": "install.sh", "/agent/install.ps1": "install.ps1"}
 PUBLIC_POST = ("/agent/enroll",)
 
 
@@ -246,21 +249,31 @@ def _version(pool, req):
     return _json(200, {"version": version, "size": len(data)})
 
 
+def ps_quote(value) -> str:
+    """A PowerShell single-quoted literal. PowerShell also reads the
+    typographic quotes U+2018..U+201B as string delimiters: doubled too."""
+    return "'" + re.sub("(['\u2018\u2019\u201a\u201b])", r"\1\1", value or "") + "'"
+
+
 def render_install_script(template_path, url, name=None, token=None) -> str:
     """The installer with the server URL (and optionally name / token) baked
-    in. The public route never passes a secret: the one-liner supplies the
-    token through the environment."""
+    in, quoted for its shell (.ps1 → PowerShell, else POSIX sh). The public
+    route never passes a secret: the one-liner supplies the token through
+    the environment."""
     with open(template_path, "r", encoding="utf-8") as f:
         text = f.read()
+    quote = ps_quote if str(template_path).endswith(".ps1") else shlex.quote
     for placeholder, value in (("@@AGENT_SERVER_URL@@", url), ("@@AGENT_NAME@@", name),
                                ("@@AGENT_ENROLL_TOKEN@@", token)):
-        text = text.replace(placeholder, shlex.quote(value) if value else "''")
+        text = text.replace(placeholder, quote(value) if value else "''")
     return text
 
 
 def _install(pool, req, template_path):
     if not template_path:
         return _json(404, {"error": "installer not available on this server"})
+    # install.ps1 sits next to install.sh.
+    template_path = os.path.join(os.path.dirname(template_path), INSTALLERS[req.path])
     try:
         text = render_install_script(template_path, req.public_url)
     except OSError:
@@ -276,7 +289,13 @@ def _install(pool, req, template_path):
 def launch_lines(url, name, token, expires_in) -> dict:
     env = (f"AGENT_SERVER_URL={shlex.quote(url)} AGENT_ENROLL_TOKEN={shlex.quote(token)} "
            f"AGENT_NAME={shlex.quote(name)}")
+    # Windows PowerShell 5.1 does not offer TLS 1.2 by default.
+    windows = ("[Net.ServicePointManager]::SecurityProtocol = "
+               "[Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12; "
+               f"$env:AGENT_SERVER_URL={ps_quote(url)}; $env:AGENT_ENROLL_TOKEN={ps_quote(token)}; "
+               f"$env:AGENT_NAME={ps_quote(name)}; irm {ps_quote(url + '/agent/install.ps1')} | iex")
     return {"launch": f"curl -fsSL {shlex.quote(url + '/agent/install.sh')} | {env} sh",
+            "launch_windows": windows,
             "launch_dev": f"{env} python3 remote_agent.py",
             "expires_in": expires_in}
 
@@ -420,7 +439,7 @@ def dispatch(pool: AgentPool, req: Request, install_template_path: Optional[str]
     framework continue)."""
     method = (req.method or "GET").upper()
     if is_agent_path(req.path):
-        if method == "GET" and req.path == "/agent/install.sh":
+        if method == "GET" and req.path in INSTALLERS:
             return _install(pool, req, install_template_path)
         table = AGENT_GET if method == "GET" else AGENT_POST if method == "POST" else {}
         fn = table.get(req.path)
