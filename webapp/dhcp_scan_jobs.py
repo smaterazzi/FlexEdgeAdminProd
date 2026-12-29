@@ -25,6 +25,37 @@ from webapp.dhcp_subnet_scan import (
 log = logging.getLogger(__name__)
 
 
+def _persist(app, domain_id, user_email: str, scan_id: str, report) -> bool:
+    """Store the scan's responders (dhcp_scan_hosts) FROM THE JOB THREAD, so
+    they are kept even when the leases page is never reloaded with the
+    results. True when stored — the leases route then skips its own save.
+    Never raises."""
+    if app is None or domain_id is None:
+        return False
+    try:
+        with app.app_context():
+            from shared.logging import audit
+            from webapp import dhcp_hosts_export
+            from webapp.models import DhcpScope
+            scope = DhcpScope.query.filter_by(id=report.scope_id,
+                                              domain_id=domain_id).first()
+            if scope is None:
+                return False
+            if dhcp_hosts_export.store_scan(scope, report) is None:
+                return False
+            audit("dhcp", "scan.subnet_sweep",
+                  target=f"{scope.engine_name}/{report.subnet_cidr}",
+                  detail=(f"targets={report.targets} icmp={report.icmp_replies} "
+                          f"arp={report.arp_replies} duration={report.duration_ms}ms "
+                          f"via node{report.source_node_index}"),
+                  source_correlation_id=scan_id, user_email=user_email or None,
+                  domain_id=domain_id)
+            return True
+    except Exception:                                         # noqa: BLE001
+        log.exception("dhcp_scan_jobs: storing scan %s failed", scan_id)
+        return False
+
+
 def start_scan(*, target: SSHTarget, cred: SSHCredential,
                ip_list: list[str], subnet_cidr: str,
                scope_id: int, user_email: str,
@@ -35,6 +66,7 @@ def start_scan(*, target: SSHTarget, cred: SSHCredential,
                exec_timeout_s: int = 600) -> str:
     """Kick off a DHCP subnet scan in a daemon thread. Returns the scan_id."""
 
+    app, domain_id = scan_jobs.request_binding()
     scan_id = scan_jobs.register_job(
         feature="dhcp",
         user_email=user_email,
@@ -119,6 +151,9 @@ def start_scan(*, target: SSHTarget, cred: SSHCredential,
                 f"complete: ICMP={icmp} ARP={arp} "
                 f"silent={max(0, len(live_results) - icmp - arp)}"
             ))
+            # Store before the job reads "done" (see engine_scan_jobs).
+            if _persist(app, domain_id, user_email, scan_id, report):
+                scan_jobs.update_extra(scan_id, scan_stored=True)
             scan_jobs.mark_done(scan_id, report)
 
     scan_jobs.spawn_runner(scan_id, _runner)

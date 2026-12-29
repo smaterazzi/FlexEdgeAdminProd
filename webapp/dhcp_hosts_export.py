@@ -34,12 +34,13 @@ MAX_INTERFACES = 200          # sheets per workbook
 
 # ── Persisting a subnet scan ────────────────────────────────────────────
 
-def store_scan(scope, report) -> int:
+def store_scan(scope, report):
     """Remember what a subnet scan found on ``scope`` (responders only).
 
     The rows of every IP the scan PROBED are replaced — a partial scan
     (pool only, custom range) leaves the rest of the subnet as it was.
     Best effort: never raises (the leases page must still render).
+    Returns the number of hosts stored, or None when storing failed.
     """
     from webapp.models import DhcpScanHost
     try:
@@ -63,7 +64,7 @@ def store_scan(scope, report) -> int:
     except Exception:                                         # noqa: BLE001
         db.session.rollback()
         log.exception("could not store the subnet scan of scope %s", getattr(scope, "id", "?"))
-        return 0
+        return None
 
 
 # ── Reading the sources ─────────────────────────────────────────────────

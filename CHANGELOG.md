@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [2.2.0-dev] - 2026-04-29 → 2026-07-22
 
+### Changed — a finished scan is always saved, even with the browser closed (2026-12-29)
+
+- Scans used to be saved by the page that shows the result. If you closed the tab or moved away during a scan and did not come back within 15 minutes, the result was lost.
+- Now the scan saves itself when it finishes: an engine scan (Engines → Tools → Scan) goes to the scan history, and a DHCP subnet scan stores the hosts that answered for **Export devices**. Failed or stopped scans are still not saved.
+
 ### Changed — the role a user has in each Domain is now visible and editable (2026-12-29)
 
 - What a user can do in a Domain (Operator, Domain Admin, Global Admin) was decided silently when the Domain box was ticked, and could not be seen or changed afterwards. The **user form** now has a **Role in Domain** selector on each Domain row, and the **user list** shows the role next to each Domain.

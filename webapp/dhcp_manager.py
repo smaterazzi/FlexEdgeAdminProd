@@ -2135,7 +2135,10 @@ def scope_leases(scope_id):
             if scan_report is None:
                 flash("Scan results expired before they could be loaded.",
                       "warning")
+            elif status.get("scan_stored"):
+                pass      # the job stored + audited the scan from its own thread
             else:
+                # Fallback: the job could not store it — do it here.
                 _log_activity(
                     "scan", "subnet_sweep", "ok",
                     f"{scope.engine_name}/{scan_report.subnet_cidr}",

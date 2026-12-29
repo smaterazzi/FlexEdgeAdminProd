@@ -23,6 +23,44 @@ from webapp.engine_scan import (
 log = logging.getLogger(__name__)
 
 
+def _persist(app, domain_id, user_email: str, scan_id: str, report) -> int | None:
+    """Write a finished scan to the scan history FROM THE JOB THREAD, so it
+    is kept even when nobody loads the result page (browser closed, tab
+    navigated away) before the in-memory job expires. Returns the
+    EngineScanRecord id, or None (nothing saved — the route falls back to
+    saving when it consumes the report). Never raises."""
+    if app is None or domain_id is None:
+        return None
+    try:
+        with app.app_context():
+            from shared.db import db
+            from shared.logging import audit
+            from webapp.models import Domain, User
+            from webapp.scan_history import service
+            domain = db.session.get(Domain, domain_id)
+            if domain is None:
+                return None
+            user = (User.query.filter_by(email=user_email).first()
+                    if user_email else None)
+            rec = service.register_scan(
+                domain, report, user_id=getattr(user, "id", None),
+                source="manual", source_correlation=scan_id[:64],
+                user_email=user_email or None)
+            if rec is None:
+                return None
+            audit("engines", "scan.scan_complete", target=report.target_label,
+                  detail=(f"icmp={report.icmp_replies} arp={report.arp_replies} "
+                          f"open_hosts={report.hosts_with_open_ports} "
+                          f"duration={report.duration_ms}ms "
+                          f"node={report.source_node_index}"),
+                  source_correlation_id=scan_id, user_email=user_email or None,
+                  domain_id=domain_id)
+            return rec.id
+    except Exception:                                         # noqa: BLE001
+        log.exception("engine_scan_jobs: saving scan %s failed", scan_id)
+        return None
+
+
 def start_scan(*, target: SSHTarget, cred: SSHCredential,
                ip_list: list[str], ports: list[int],
                user_email: str,
@@ -48,6 +86,7 @@ def start_scan(*, target: SSHTarget, cred: SSHCredential,
     """
 
     total = len(ip_list) + (len(ip_list) * len(ports) if ports else 0)
+    app, domain_id = scan_jobs.request_binding()
     scan_id = scan_jobs.register_job(
         feature="engines",
         user_email=user_email,
@@ -199,6 +238,12 @@ def start_scan(*, target: SSHTarget, cred: SSHCredential,
                 f"ARP={report.arp_replies} "
                 f"open-port hosts={report.hosts_with_open_ports}"
             ))
+            # Save BEFORE the job reads "done": the watcher's next poll
+            # then finds the history record id and goes straight to it.
+            record_id = _persist(app, domain_id, user_email, scan_id, report)
+            if record_id is not None:
+                scan_jobs.update_extra(scan_id, history_record_id=record_id)
+                scan_jobs.append_log(scan_id, f"saved to scan history (#{record_id})")
             scan_jobs.mark_done(scan_id, report)
 
     scan_jobs.spawn_runner(scan_id, _runner)

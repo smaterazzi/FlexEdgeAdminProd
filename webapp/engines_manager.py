@@ -594,7 +594,8 @@ def tools_scan():
     if scan_id:
         status = engine_scan_jobs.get_status(scan_id, user_email=user_email)
         if status is None:
-            flash("Scan job not found or expired — start a new one.", "info")
+            flash("Scan job not found or expired. If the scan finished, it is in "
+                  "the scan history; otherwise start a new one.", "info")
         elif status["state"] == "running":
             scan_running = status
         elif status["state"] == "failed":
@@ -604,10 +605,24 @@ def tools_scan():
         else:  # done
             scan_report = engine_scan_jobs.consume_report(
                 scan_id, user_email=user_email)
+            saved = None
+            if status.get("history_record_id"):
+                # The job already saved the scan (and audited it) from its
+                # own thread — go to the permanent page. get_scan re-checks
+                # the record belongs to the active Domain.
+                from webapp.scan_history import service as _scan_history
+                saved = _scan_history.get_scan(_current_domain(),
+                                               status["history_record_id"])
+            if saved is not None:
+                return redirect(url_for("scan_history.detail", scan_id=saved.id))
             if scan_report is None:
                 flash("Scan results expired before they could be loaded.",
                       "warning")
+            elif status.get("history_record_id"):
+                pass      # saved by the job, but not visible in this Domain
             else:
+                # Fallback: the job could not save (no Domain bound, DB
+                # error) — save from this request, as before 2026-12-29.
                 _log_activity_engines(
                     "scan", "scan_complete", "ok",
                     f"{scan_report.target_label}",

@@ -80,6 +80,19 @@ def _request_domain_id():
         return None
 
 
+def request_binding() -> tuple:
+    """``(app, domain_id)`` of the request that starts a job — what its
+    runner thread needs to write to the database when the job ends (the
+    request, its `g` and its app context are gone by then). ``(None, None)``
+    outside an app context: the runner then skips its own save and the
+    route that consumes the report does it, as before."""
+    try:
+        from flask import current_app
+        return current_app._get_current_object(), _request_domain_id()
+    except Exception:
+        return None, None
+
+
 def _check_owner(s: dict, user_email: str) -> bool:
     """Don't leak scans across users. Empty user_email = system caller.
 

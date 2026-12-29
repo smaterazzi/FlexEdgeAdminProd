@@ -68,13 +68,17 @@ def register_scan(domain, report, *,
                   user_id: Optional[int] = None,
                   schedule_id: Optional[int] = None,
                   source: str = "manual",
-                  source_correlation: str = "") -> Optional[EngineScanRecord]:
+                  source_correlation: str = "",
+                  user_email: Optional[str] = None) -> Optional[EngineScanRecord]:
     """Persist an EngineScanReport into the DB.
 
     Returns the inserted EngineScanRecord on success, None on failure.
     Failures are audit-logged but never raised — the caller already has
     the in-memory results, so a missed write degrades gracefully to
     "results visible this session, gone next time".
+
+    ``user_email`` names the operator in the audit row when this runs in
+    the scan's background thread (no request to read it from).
     """
     if domain is None or report is None:
         return None
@@ -141,7 +145,8 @@ def register_scan(domain, report, *,
               detail=(f"online={online} ports={len(report.ports_scanned)} "
                       f"targets={rec.total_targets} "
                       f"duration_ms={rec.duration_ms} source={source}"),
-              source_correlation_id=source_correlation or None)
+              source_correlation_id=source_correlation or None,
+              user_email=user_email, domain_id=domain.id)
         return rec
     except Exception as exc:
         log.warning("register_scan failed: %s", exc)
@@ -153,7 +158,8 @@ def register_scan(domain, report, *,
             audit(FEATURE, "scan.persist", status="error",
                   target=getattr(report, "target_label", ""),
                   detail=str(exc)[:400],
-                  source_correlation_id=source_correlation or None)
+                  source_correlation_id=source_correlation or None,
+                  user_email=user_email, domain_id=getattr(domain, "id", None))
         except Exception:
             pass
         return None
