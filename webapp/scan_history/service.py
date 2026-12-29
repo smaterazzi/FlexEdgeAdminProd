@@ -222,6 +222,73 @@ def get_scan(domain, scan_id: int) -> Optional[EngineScanRecord]:
             .first())
 
 
+# Safety cap of the combined export (rows read from the database).
+EXPORT_MAX_ROWS = 200_000
+
+
+def discovered_hosts(domain, *,
+                     engine_name: Optional[str] = None,
+                     iface_label: Optional[str] = None,
+                     starred_only: bool = False,
+                     since_days: Optional[int] = None,
+                     max_rows: int = EXPORT_MAX_ROWS,
+                     ) -> list[tuple[EngineScanRecord, EngineScanHost]]:
+    """Every host that ANSWERED in the Domain's scans, newest scan first.
+
+    "Answered" = an ICMP reply, an ARP reply or at least one open port; the
+    targets that stayed silent are not hosts. Same filters as `list_scans`.
+    One query; returns at most ``max_rows + 1`` pairs so the caller can tell
+    the result was cut.
+    """
+    if domain is None:
+        return []
+    q = (db.session.query(EngineScanRecord, EngineScanHost)
+         .join(EngineScanHost, EngineScanHost.scan_id == EngineScanRecord.id)
+         .filter(EngineScanRecord.domain_id == domain.id)
+         .filter(or_(EngineScanHost.icmp_reply.is_(True),
+                     EngineScanHost.arp_reply.is_(True),
+                     EngineScanHost.open_ports_csv != "")))
+    if engine_name:
+        q = q.filter(EngineScanRecord.engine_name == engine_name)
+    if iface_label:
+        q = q.filter(EngineScanRecord.source_iface_label == iface_label)
+    if starred_only:
+        q = q.filter(EngineScanRecord.starred.is_(True))
+    if since_days and since_days > 0:
+        from datetime import timedelta
+        cutoff = datetime.now(timezone.utc) - timedelta(days=since_days)
+        q = q.filter(EngineScanRecord.started_at >= cutoff)
+    return (q.order_by(EngineScanRecord.started_at.desc(),
+                       EngineScanRecord.id.desc(),
+                       EngineScanHost.ip_int.asc(),
+                       EngineScanHost.ip.asc())
+             .limit(max_rows + 1).all())
+
+
+def latest_per_host(pairs) -> list[dict]:
+    """Fold `discovered_hosts` pairs to one entry per (engine, interface, IP).
+
+    The newest sighting wins (pairs arrive newest scan first); each entry
+    also says when the host was first seen and in how many scans. Sorted by
+    engine, interface, numeric IP.
+    """
+    out: dict[tuple, dict] = {}
+    for rec, host in pairs:
+        key = (rec.engine_name, rec.source_iface_label, host.ip)
+        entry = out.get(key)
+        if entry is None:
+            out[key] = {"rec": rec, "host": host, "first_seen": rec.started_at,
+                        "seen_in_scans": 1}
+        else:
+            entry["seen_in_scans"] += 1
+            if rec.started_at and (entry["first_seen"] is None
+                                   or rec.started_at < entry["first_seen"]):
+                entry["first_seen"] = rec.started_at
+    return sorted(out.values(),
+                  key=lambda e: (e["rec"].engine_name, e["rec"].source_iface_label,
+                                 e["host"].ip_int or 0, e["host"].ip))
+
+
 def get_hosts(scan: EngineScanRecord) -> list[EngineScanHost]:
     """Return a scan's hosts ordered by numeric IP."""
     if scan is None:

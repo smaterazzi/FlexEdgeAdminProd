@@ -351,6 +351,68 @@
     }
   }
 
+  // Several tables of one page as ONE sheet (e.g. the DHCP leases + the
+  // "discovered hosts" card). Columns are matched by header label — a
+  // <th data-export-label="…"> overrides the visible text so two tables can
+  // name the same field differently on screen — in order of first
+  // appearance; a table without a column leaves it empty. A leading
+  // "Source" column says which table a row came from
+  // (<table data-export-source="…">, else its export name / id).
+  // Same rule as a single-table export: only the rows currently shown.
+  function collectMerged(tables) {
+    var header = ["Source"], index = { }, rows = [];
+    tables.forEach(function (table) {
+      var hr = table && headerRow(table);
+      var tbody = table && table.tBodies && table.tBodies[0];
+      if (!hr || !tbody) return;
+      var cols = exportableColumns(hr).map(function (c) {
+        var label = (c.th && c.th.dataset.exportLabel) || c.label;
+        if (index[label] == null) { index[label] = header.length; header.push(label); }
+        return { index: c.index, at: index[label] };
+      });
+      var ds = table.dataset || {};
+      var source = ds.exportSource || ds.exportName || table.id || "";
+      var colCount = hr.cells.length;
+      Array.prototype.forEach.call(tbody.rows, function (r) {
+        if (r.children.length !== colCount || !isVisible(r)) return;
+        var out = [source];
+        cols.forEach(function (c) { out[c.at] = cellText(r.children[c.index]); });
+        rows.push(out);
+      });
+    });
+    rows.forEach(function (r) {
+      for (var i = 0; i < header.length; i++) if (r[i] == null) r[i] = "";
+    });
+    return { header: header, rows: rows };
+  }
+
+  // name: filename stem + sheet name (a date stamp is appended).
+  function exportTables(tables, format, name) {
+    var data = collectMerged(Array.prototype.slice.call(tables || []));
+    if (!data.rows.length) {
+      window.alert("Nothing to export — no rows match the current filters.");
+      return;
+    }
+    var fake = { dataset: { exportName: name || "export" }, id: "" };
+    if (format === "csv") {
+      download(new Blob([toCsv(data)], { type: "text/csv;charset=utf-8" }),
+               baseName(fake) + ".csv");
+    } else {
+      download(zip(workbookParts(data, sheetName(fake))), baseName(fake) + ".xlsx");
+    }
+  }
+
+  // Declarative hook: <button data-export-tables="#a, #b"
+  //                           data-export-format="xlsx|csv"
+  //                           data-export-name="…">
+  document.addEventListener("click", function (ev) {
+    var btn = ev.target.closest && ev.target.closest("[data-export-tables]");
+    if (!btn) return;
+    ev.preventDefault();
+    exportTables(document.querySelectorAll(btn.dataset.exportTables),
+                 btn.dataset.exportFormat || "xlsx", btn.dataset.exportName);
+  });
+
   // ── UI ────────────────────────────────────────────────────────────────
 
   function buildControl(table) {
@@ -409,7 +471,8 @@
   window.FEATableExport = {
     enhance: enhance,
     enhanceAll: enhanceAll,
-    exportTable: exportTable      // for a bespoke button elsewhere on a page
+    exportTable: exportTable,     // for a bespoke button elsewhere on a page
+    exportTables: exportTables    // several tables merged into one sheet
   };
 
   if (document.readyState === "loading") {

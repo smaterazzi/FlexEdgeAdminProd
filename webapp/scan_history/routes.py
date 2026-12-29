@@ -11,6 +11,8 @@ Phase 1 surface:
   POST /engines/scans/admin/sweep           Manual retention sweep
   POST /engines/scans/admin/settings        Update retention settings
   GET  /engines/scans/<id>.csv              CSV export of one scan
+  GET  /engines/scans/hosts.csv             Combined export: every host that
+                                            answered, across the Domain's scans
 
 Phase 2/3/4 routes (compare / graph / schedules) are spec'd but not
 yet implemented — see docs/Engines-ScanHistory.md.
@@ -414,6 +416,115 @@ def graph_json():
         "iface": iface_label or "",
         "since_days": since_days or 0,
     })
+
+
+# ── Combined export: the hosts of every scan ────────────────────────────
+
+_HOST_COLUMNS = ["ip", "mac", "vendor", "hostname", "icmp_reply", "arp_reply",
+                 "open_ports", "switch_ip", "switch_name", "switch_port",
+                 "switch_vlan", "poe_state", "poe_power_w", "located_at",
+                 "locate_note"]
+
+
+def _iso(ts) -> str:
+    return ts.isoformat(timespec="seconds") if ts else ""
+
+
+def _host_cells(h) -> list[str]:
+    try:
+        from webapp.oui_db import lookup_vendor
+        vendor = lookup_vendor(h.mac) if h.mac else ""
+    except Exception:                                   # noqa: BLE001
+        vendor = ""
+    return [csv_safe(h.ip), csv_safe(h.mac or ""), csv_safe(vendor),
+            csv_safe(h.hostname or ""),
+            "1" if h.icmp_reply else "0", "1" if h.arp_reply else "0",
+            csv_safe(h.open_ports_csv or ""),
+            csv_safe(h.switch_ip or ""), csv_safe(h.switch_name or ""),
+            csv_safe(h.switch_port or ""), csv_safe(h.switch_vlan or ""),
+            csv_safe(h.poe_state or ""),
+            "" if h.poe_power_w is None else f"{h.poe_power_w:g}",
+            _iso(h.located_at), csv_safe(h.locate_note or "")]
+
+
+@scan_history_bp.route("/hosts.csv", methods=["GET"])
+@profile_required_admin
+def export_hosts_csv():
+    """Every host that answered in the active Domain's scans, one file.
+
+    Honours the history page's filters (engine / iface / days / starred).
+    ``mode=latest`` (default): one row per engine + interface + IP, from the
+    newest scan that saw it. ``mode=all``: one row per host per scan.
+    """
+    domain = _current_domain()
+    if domain is None:
+        flash("No active Domain — pick one first.", "warning")
+        return redirect(url_for("engines.clusters"))
+    engine_name = (request.args.get("engine") or "").strip() or None
+    iface_label = (request.args.get("iface") or "").strip() or None
+    starred_only = request.args.get("starred") == "1"
+    try:
+        since_days = int(request.args.get("days") or "0") or None
+    except ValueError:
+        since_days = None
+    mode = "all" if request.args.get("mode") == "all" else "latest"
+
+    pairs = service.discovered_hosts(domain,
+                                     engine_name=engine_name,
+                                     iface_label=iface_label,
+                                     starred_only=starred_only,
+                                     since_days=since_days)
+    back = url_for("scan_history.history", engine=engine_name, iface=iface_label,
+                   days=since_days, starred="1" if starred_only else None)
+    if len(pairs) > service.EXPORT_MAX_ROWS:
+        flash(f"More than {service.EXPORT_MAX_ROWS:,} host rows match — narrow "
+              "the filters (engine, interface or period) and export again.",
+              "warning")
+        return redirect(back)
+    if not pairs:
+        flash("No host answered in the scans that match these filters — "
+              "nothing to export.", "info")
+        return redirect(back)
+
+    buf = StringIO()
+    w = csv.writer(buf)
+    if mode == "latest":
+        rows = service.latest_per_host(pairs)
+        w.writerow(["engine", "interface"] + _HOST_COLUMNS
+                   + ["last_seen", "first_seen", "seen_in_scans", "last_scan_id"])
+        for e in rows:
+            rec = e["rec"]
+            w.writerow([csv_safe(rec.engine_name), csv_safe(rec.source_iface_label)]
+                       + _host_cells(e["host"])
+                       + [_iso(rec.started_at), _iso(e["first_seen"]),
+                          e["seen_in_scans"], rec.id])
+        n_rows = len(rows)
+    else:
+        w.writerow(["scan_id", "scan_started", "engine", "interface", "target"]
+                   + _HOST_COLUMNS)
+        for rec, h in pairs:
+            w.writerow([rec.id, _iso(rec.started_at), csv_safe(rec.engine_name),
+                        csv_safe(rec.source_iface_label),
+                        csv_safe(rec.target_label or "")] + _host_cells(h))
+        n_rows = len(pairs)
+
+    from shared.logging import audit
+    audit(service.FEATURE, "hosts.export",
+          target=f"domain={domain.id}",
+          detail=(f"mode={mode} rows={n_rows} "
+                  f"scans={len({rec.id for rec, _ in pairs})} "
+                  f"engine={engine_name or '*'} iface={iface_label or '*'} "
+                  f"days={since_days or 'all'} starred={int(starred_only)}"))
+    from datetime import datetime
+    fname = safe_filename(
+        f"scan-hosts-{domain.slug}-{mode}-{datetime.now():%Y%m%d-%H%M}.csv",
+        default="scan-hosts.csv",
+    )
+    # BOM so Excel reads the file as UTF-8.
+    return Response(
+        "\ufeff" + buf.getvalue(), mimetype="text/csv",
+        headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+    )
 
 
 # ── CSV export ──────────────────────────────────────────────────────────

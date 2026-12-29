@@ -331,6 +331,7 @@
        It still gets the standard search + export; the lease-state filter
        chips compose with the search via FERowFilter (table-core.js). #}
     <table class="table table-sm table-hover mb-0 managed-table" data-no-sort id="leases-table"
+           data-export-source="lease"
            data-export-name="dhcp-leases-{{ scope.engine_name }}-{{ scope.interface_id }}">
       <thead>
         <tr>
@@ -484,14 +485,29 @@
       Devices answering on {{ scope.subnet_cidr }} that aren't in <code>dhcpd.leases</code> —
       typically static IPs or non-DHCP clients.
     </span>
+    {# Leases + discovered hosts in ONE file (table-export.js exportTables).
+       Client-side: this scan's results live only on this page. #}
+    <span class="btn-group btn-group-sm ms-2 flex-shrink-0" id="export-all-hosts">
+      <button type="button" class="btn btn-outline-success"
+              data-export-tables="#leases-table, #discovered-table" data-export-format="xlsx"
+              data-export-name="dhcp-hosts-{{ scope.engine_name }}-{{ scope.interface_id }}"
+              title="Leases and discovered hosts in one file — the rows currently shown in both tables">
+        <i class="bi bi-file-earmark-excel"></i> Export leases + discovered
+      </button>
+      <button type="button" class="btn btn-outline-secondary"
+              data-export-tables="#leases-table, #discovered-table" data-export-format="csv"
+              data-export-name="dhcp-hosts-{{ scope.engine_name }}-{{ scope.interface_id }}"
+              title="Same rows as .csv (UTF-8)">CSV</button>
+    </span>
   </div>
   <div class="table-responsive">
-    <table class="table table-sm table-hover mb-0 managed-table"
+    <table class="table table-sm table-hover mb-0 managed-table" id="discovered-table"
+           data-export-source="discovered (no lease)"
            data-export-name="dhcp-scan-discovered-{{ scope.engine_name }}-{{ scope.interface_id }}">
       <thead>
         <tr>
           <th>IP</th>
-          <th>MAC (from ARP)</th>
+          <th data-export-label="MAC">MAC (from ARP)</th>
           <th>Vendor</th>
           <th>Discovery</th>
           <th>Reservation</th>

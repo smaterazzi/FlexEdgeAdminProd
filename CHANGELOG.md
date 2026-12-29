@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [2.2.0-dev] - 2026-04-29 → 2026-07-22
 
+### Added — export all discovered hosts in one file (2026-12-29)
+
+- **Engine scan history** has an **Export all hosts** button: one CSV with every host that answered in the scans of the selected Domain, following the filters of the page (engine, interface, period, starred). One row per host from the newest scan that saw it, with first seen / last seen / number of scans; **per scan** gives one row per host per scan instead.
+- **DHCP leases**, after a subnet scan: **Export leases + discovered** puts the lease table and the "Discovered hosts" card in one Excel or CSV file, with a column saying where each row comes from. It exports the rows currently shown.
+- Fixed a stray quote in the markup of the scan tool's results table.
+
 ### Added — Windows installer for the remote agent (2026-12-29, not yet verified on Windows)
 
 - The enrollment-token page has a third box, **Windows**: one line to paste in PowerShell. It downloads and checks the agent, enrolls it, and registers a scheduled task that starts the agent when that user logs on — or when Windows boots, with `AGENT_AT_STARTUP=1` from an administrator PowerShell.

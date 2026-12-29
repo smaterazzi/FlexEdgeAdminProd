@@ -7,6 +7,22 @@
     <i class="bi bi-clock-history"></i> Engine Scan History
   </h2>
   <div class="d-flex gap-2">
+    {# Combined export: every host that answered, across the scans that
+       match the filters below (not only the page shown). #}
+    {% set _xf = {'engine': f_engine or none, 'iface': f_iface or none,
+                  'days': f_days or none, 'starred': '1' if f_starred else none} %}
+    <div class="btn-group btn-group-sm">
+      <a href="{{ url_for('scan_history.export_hosts_csv', **_xf) }}"
+         class="btn btn-outline-success" id="export-hosts-latest"
+         title="One row per host (engine + interface + IP), from the newest scan that saw it. Covers every scan matching the filters, not only this page.">
+        <i class="bi bi-filetype-csv"></i> Export all hosts
+      </a>
+      <a href="{{ url_for('scan_history.export_hosts_csv', mode='all', **_xf) }}"
+         class="btn btn-outline-secondary" id="export-hosts-all"
+         title="One row per host per scan — the full history of sightings">
+        per scan
+      </a>
+    </div>
     <a href="{{ url_for('scan_history.graph') }}" class="btn btn-sm btn-outline-secondary">
       <i class="bi bi-graph-up"></i> Time graph
     </a>
