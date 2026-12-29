@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [2.2.0-dev] - 2026-04-29 → 2026-07-22
 
+### Added — DHCP Scopes: show all firewall interfaces (2026-12-29)
+
+- The DHCP Scopes page has a **Show all interfaces** switch, off by default. On, the list also shows every other interface of the Domain's firewalls — greyed, with zone and subnet — marked **No DHCP**, **DHCP on · not discovered** (run Discover for that engine), **Scope hidden** or **Unknown** when SMC could not be read.
+- The interfaces are read from SMC and cached; **Refresh from SMC** reads them again. The first load after a restart can take a while on a Domain with many firewalls.
+
 ### Added — export all discovered hosts in one file (2026-12-29)
 
 - **Engine scan history** has an **Export all hosts** button: one CSV with every host that answered in the scans of the selected Domain, following the filters of the page (engine, interface, period, starred). One row per host from the newest scan that saw it, with first seen / last seen / number of scans; **per scan** gives one row per host per scan instead.

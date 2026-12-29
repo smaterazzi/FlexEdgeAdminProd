@@ -70,22 +70,59 @@
   </div>
 </div>
 
+{% set _iface_rows = iface_view.rows if iface_view else [] %}
 <div class="card">
-  <div class="card-header d-flex justify-content-between align-items-center">
+  <div class="card-header d-flex justify-content-between align-items-center flex-wrap gap-2">
     <h5 class="mb-0">Tracked scopes</h5>
-    {% if show_all %}
-    <a href="{{ url_for('dhcp.scopes_list') }}" class="btn btn-sm btn-outline-secondary"
-       title="Hide scopes whose engine has no fully-verified SSH credentials.">
-      <i class="bi bi-funnel"></i> Hide unusable
-    </a>
-    {% elif hidden_count %}
-    <a href="{{ url_for('dhcp.scopes_list', show_all=1) }}"
-       class="btn btn-sm btn-outline-warning"
-       title="Reveal scopes whose engine has no fully-verified SSH credentials. Useful for cleanup of stale scopes.">
-      <i class="bi bi-eye"></i> Show all (+{{ hidden_count }} hidden)
-    </a>
-    {% endif %}
+    <div class="d-flex align-items-center flex-wrap gap-2">
+      {# "Show all interfaces" — off by default. Adds the firewall
+         interfaces that are not a tracked scope (read from SMC through the
+         shared cache). A link styled as a switch: the state lives in the
+         URL (?interfaces=1), so it survives reload and can be bookmarked. #}
+      <a href="{{ url_for('dhcp.scopes_list', show_all=1 if show_all else none, interfaces=none if show_interfaces else 1) }}"
+         class="form-check form-switch mb-0 text-decoration-none text-reset d-flex align-items-center"
+         id="toggle-all-interfaces" role="switch" aria-checked="{{ 'true' if show_interfaces else 'false' }}"
+         title="Also list the firewall interfaces that are not a DHCP scope (no DHCP server, or not discovered yet).">
+        <input type="checkbox" class="form-check-input me-2" tabindex="-1"
+               style="pointer-events:none" {% if show_interfaces %}checked{% endif %}>
+        <span class="small">Show all interfaces</span>
+      </a>
+      {% if show_interfaces and iface_view %}
+      <span class="small text-muted" id="iface-freshness">
+        {% if iface_view.cached %}
+          {% set _m = ((iface_view.age_seconds or 0) / 60)|round(0)|int %}
+          <i class="bi bi-database-check"></i> interfaces cached · {{ _m if _m else '<1' }} min ago
+        {% else %}
+          <i class="bi bi-cloud-download"></i> interfaces fresh from SMC
+        {% endif %}
+      </span>
+      <a href="{{ url_for('dhcp.scopes_list', show_all=1 if show_all else none, interfaces=1, refresh=1) }}"
+         class="btn btn-sm btn-outline-secondary"
+         title="Read the interfaces again from SMC.">
+        <i class="bi bi-arrow-clockwise"></i> Refresh from SMC
+      </a>
+      {% endif %}
+      {% if show_all %}
+      <a href="{{ url_for('dhcp.scopes_list', interfaces=1 if show_interfaces else none) }}" class="btn btn-sm btn-outline-secondary"
+         title="Hide scopes whose engine has no fully-verified SSH credentials.">
+        <i class="bi bi-funnel"></i> Hide unusable
+      </a>
+      {% elif hidden_count %}
+      <a href="{{ url_for('dhcp.scopes_list', show_all=1, interfaces=1 if show_interfaces else none) }}"
+         class="btn btn-sm btn-outline-warning"
+         title="Reveal scopes whose engine has no fully-verified SSH credentials. Useful for cleanup of stale scopes.">
+        <i class="bi bi-eye"></i> Show all (+{{ hidden_count }} hidden)
+      </a>
+      {% endif %}
+    </div>
   </div>
+  {% if iface_view and iface_view.errors %}
+  <div class="alert alert-warning small mb-0 rounded-0 border-0 border-bottom" id="iface-errors">
+    <i class="bi bi-exclamation-triangle"></i>
+    Some interfaces could not be read from SMC:
+    {% for e in iface_view.errors %}<div><code>{{ e }}</code></div>{% endfor %}
+  </div>
+  {% endif %}
   {% if hidden_count and not show_all %}
   <div class="alert alert-info small mb-0 rounded-0 border-0 border-bottom">
     <i class="bi bi-info-circle"></i>
@@ -95,13 +132,13 @@
     or click <strong>Show all</strong> above to reveal for cleanup.
   </div>
   {% endif %}
-  {% if scopes %}
+  {% if scopes or _iface_rows %}
   <div class="table-responsive">
     <table class="table table-hover mb-0 sortable-table">
       <thead>
         <tr>
           <th>Engine</th><th>Interface</th><th>Subnet</th>
-          <th data-sort-type="ip">Pool</th><th>Enabled</th><th>Last synced</th>
+          <th data-sort-type="ip">Pool</th><th>{{ 'DHCP' if show_interfaces else 'Enabled' }}</th><th>Last synced</th>
           <th data-no-sort></th>
         </tr>
       </thead>
@@ -137,16 +174,46 @@
           </td>
         </tr>
         {% endfor %}
+        {# Interfaces that are not a tracked scope ("Show all interfaces"). #}
+        {% for r in _iface_rows %}
+        <tr class="iface-row text-muted" data-iface-state="{{ r.state }}">
+          <td>{{ r.engine_name }}</td>
+          <td>{{ r.interface_id }}{% if r.zone %} <small class="text-muted">— {{ r.zone }}</small>{% endif %}</td>
+          <td data-sort-value="{{ r.subnets[0] if r.subnets else '' }}">
+            {% for n in r.subnets %}<code title="{{ r.addresses|join(', ') }}">{{ n }}</code>{% if not loop.last %} {% endif %}{% else %}<span title="No IP address on this interface">—</span>{% endfor %}
+          </td>
+          <td class="small" data-sort-value="">—</td>
+          <td>
+            {% if r.state == 'no_dhcp' %}
+              <span class="badge border border-secondary text-secondary"
+                    title="No internal DHCP server on this interface in SMC">No DHCP</span>
+            {% elif r.state == 'not_discovered' %}
+              <span class="badge bg-warning text-dark"
+                    title="SMC runs a DHCP server on this interface, but it is not tracked here yet. Use Discover above for this engine.">DHCP on · not discovered</span>
+            {% elif r.state == 'hidden_scope' %}
+              <span class="badge bg-secondary"
+                    title="A tracked scope, hidden because its engine has no fully-verified SSH credentials. Use Show all to reveal it.">Scope hidden</span>
+            {% else %}
+              <span class="badge border border-secondary text-secondary"
+                    title="The DHCP state of this engine could not be read from SMC">Unknown</span>
+            {% endif %}
+          </td>
+          <td class="small">—</td>
+          <td></td>
+        </tr>
+        {% endfor %}
       </tbody>
     </table>
   </div>
+  {% elif show_interfaces and iface_view and not iface_view.errors %}
+  <div class="p-3 text-muted small">No scopes tracked, and SMC reports no interface on the engines of this Domain.</div>
   {% else %}
   {% if hidden_count and not show_all %}
   <div class="p-3 text-muted small">
     All {{ hidden_count }} discovered scope(s) are hidden because their
     engines have no fully-verified SSH credentials in this Domain.
     <a href="{{ url_for('dhcp.credentials_list') }}">Enroll credentials</a> or
-    <a href="{{ url_for('dhcp.scopes_list', show_all=1) }}">show them anyway</a>
+    <a href="{{ url_for('dhcp.scopes_list', show_all=1, interfaces=1 if show_interfaces else none) }}">show them anyway</a>
     for cleanup.
   </div>
   {% else %}

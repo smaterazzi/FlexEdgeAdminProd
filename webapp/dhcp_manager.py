@@ -812,6 +812,10 @@ def system_phase0_revoke():
 def scopes_list():
     domain_id = _active_domain_id()
     show_all = request.args.get("show_all") == "1"
+    # "Show all interfaces": also list the firewall interfaces that are not
+    # a tracked scope (no DHCP server, or never discovered). Off by default.
+    show_interfaces = request.args.get("interfaces") == "1"
+    all_scopes = []
     if domain_id is None:
         scopes = []
         hidden_count = 0
@@ -841,9 +845,24 @@ def scopes_list():
     # engine. We pass the Domain object so the template can render its
     # identity + the hidden tenant_id/api_key_id the discover POST needs.
     domain_obj = getattr(g, "domain", None)
+    iface_view = None
+    if show_interfaces and domain_obj is not None and domain_obj.api_key is not None:
+        shown = {(s.engine_name, s.interface_id) for s in scopes}
+        tracked = {(s.engine_name, s.interface_id) for s in all_scopes}
+        try:
+            from webapp import dhcp_interfaces
+            iface_view = dhcp_interfaces.untracked_interfaces(
+                domain_obj, _smc_cfg_dict(domain_obj),
+                shown=shown, hidden=tracked - shown,
+                refresh=request.args.get("refresh") == "1")
+        except Exception as exc:                              # noqa: BLE001
+            log.exception("DHCP scopes: reading all interfaces failed")
+            iface_view = {"rows": [], "errors": [f"{type(exc).__name__}: {exc}"],
+                          "engines": 0, "cached": False, "age_seconds": None}
     return render_template("dhcp/scopes.html", scopes=scopes,
                            domain_obj=domain_obj,
-                           hidden_count=hidden_count, show_all=show_all)
+                           hidden_count=hidden_count, show_all=show_all,
+                           show_interfaces=show_interfaces, iface_view=iface_view)
 
 
 @dhcp_bp.route("/scopes/discover", methods=["POST"])
