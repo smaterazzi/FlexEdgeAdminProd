@@ -36,6 +36,22 @@ die() { printf '%s\n' "remote-agent: error: $*" >&2; exit 1; }
 shq() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
 xmlq() { printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'; }
 
+# How to get Python 3.9+ on this machine (printed, never run: it needs sudo).
+python_hint() {
+  case "$(uname -s)" in
+    Darwin) printf '%s' "Install it with: xcode-select --install  (or from https://www.python.org/downloads/macos/), then run this line again." ;;
+    *)
+      if command -v apt-get >/dev/null 2>&1; then c="sudo apt-get update && sudo apt-get install -y python3"
+      elif command -v dnf >/dev/null 2>&1; then c="sudo dnf install -y python3"
+      elif command -v yum >/dev/null 2>&1; then c="sudo yum install -y python3"
+      elif command -v zypper >/dev/null 2>&1; then c="sudo zypper install -y python3"
+      elif command -v apk >/dev/null 2>&1; then c="sudo apk add python3"
+      else c=""; fi
+      if [ -n "$c" ]; then printf '%s' "Install it with: $c  - then run this line again."
+      else printf '%s' "Install Python 3.9 or later (https://www.python.org/downloads/), then run this line again."; fi ;;
+  esac
+}
+
 main() {
   set -eu
   AGENT_SERVER_URL="${AGENT_SERVER_URL:-$DEFAULT_AGENT_SERVER_URL}"
@@ -53,13 +69,13 @@ main() {
   [ -n "$SLUG" ] || SLUG=agent
 
   HOME_DIR="${AGENT_HOME:-$HOME/remote-agent}"
-  command -v python3 >/dev/null 2>&1 || die "python3 not found (3.9+ required)"
+  command -v python3 >/dev/null 2>&1 || die "python3 not found (3.9+ required). $(python_hint)"
   command -v curl >/dev/null 2>&1 || die "curl not found"
   mkdir -p "$HOME_DIR"; chmod 700 "$HOME_DIR"
   HOME_DIR="$(cd "$HOME_DIR" && pwd)"
   PY="$(command -v python3)"
   "$PY" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)' \
-    || die "python3 is older than 3.9 ($PY)"
+    || die "python3 is older than 3.9 ($PY). $(python_hint)"
 
   # 1. The agent script, verified against the server's version header.
   say "downloading the agent script from $AGENT_SERVER_URL"

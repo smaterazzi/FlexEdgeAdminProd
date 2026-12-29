@@ -12,7 +12,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - On Windows the agent now restarts itself correctly after an automatic update, logs to a file and opens no window.
 - The installer makes the agent's folders readable only by that user, SYSTEM and Administrators, and stops — before downloading anything or using the token — if it cannot. The install folder must contain only the agent: other files, subfolders or links stop the install.
 - macOS agents: when the Keychain does not answer, the agent's key is no longer written to its log.
-- **Nobody has run it on a real Windows machine yet.** The download, enrollment, update and stop paths were run on macOS with PowerShell 7; the scheduled-task step was not. Use Linux or macOS when you can; the first-run checklist is in docs/RemoteAgents.md § Windows.
+- **Requirements are handled for you.** The Windows installer first checks that the Portal is reachable, installs Python for that user when it is missing (no administrator rights), and tells you at the end if the OpenSSH client needed for switch queries is missing or too old, with the command to add it. On macOS and Linux the installer now prints the exact command to install Python when it is missing.
+- **Nobody has run it on a real Windows machine yet.** The download, enrollment, update and stop paths were run on macOS with PowerShell 7; the scheduled-task step was not. Use Linux or macOS when you can; steps and the first-run checklist are in the deployment guide, § Installing an agent on Windows.
 - macOS and Linux agents are unchanged. Agents already installed update themselves to the new script as usual.
 
 ### Added — local accounts for people without Azure AD (2026-12-17)

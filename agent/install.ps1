@@ -23,6 +23,13 @@
 #                        (needs an elevated PowerShell). Default: start when
 #                        this user logs on.
 #   AGENT_EXECUTORS      optional "module[:setup]" with project executors
+#   AGENT_NO_AUTO_INSTALL  1 = never install Python; stop and say how instead
+#
+# The one requirement is Python 3.9+. When it is missing the installer adds
+# it for this user (no administrator rights): through winget, else the
+# python.org installer, run only if its sha256 is the known release's. It
+# first checks that the Portal is reachable, and at the end says whether the
+# OpenSSH client (needed only for switch queries) is present and recent.
 #
 # Zero dependencies beyond Python 3.9+. The installer downloads the agent
 # script (checking X-Agent-Script-Version against its sha256), writes
@@ -68,19 +75,90 @@
         }
     }
 
-    # 0. Python 3.9+ (the real interpreter path, not the py launcher or a Store alias).
-    $Probe = 'import sys; print(sys.executable) if sys.version_info >= (3, 9) else sys.exit(1)'
-    $Py = $null
-    foreach ($Candidate in @(@{ Exe = 'py'; Args = @('-3') }, @{ Exe = 'python'; Args = @() },
-                             @{ Exe = 'python3'; Args = @() })) {
-        if (-not (Get-Command $Candidate.Exe -ErrorAction SilentlyContinue)) { continue }
-        $CandidateArgs = $Candidate.Args
-        $Found = Native { & $Candidate.Exe @CandidateArgs -I -c $Probe 2>$null } | Select-Object -Last 1
-        if ($LASTEXITCODE -eq 0 -and $Found -and (Test-Path -LiteralPath "$Found".Trim())) {
-            $Py = "$Found".Trim(); break
+    if ($OnWindows -and [Environment]::OSVersion.Version.Major -lt 10) {
+        throw 'remote-agent: Windows 10 / Windows Server 2016 or later is required'
+    }
+
+    # 0a. Can this machine reach the Portal? Said now, in plain words, not as a failed download later.
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    try {
+        (New-Object System.Net.WebClient).DownloadString("$Server/agent/version") | Out-Null
+    } catch {
+        throw ("remote-agent: cannot reach $Server from this machine ($($_.Exception.GetBaseException().Message)). " +
+               'Check the address, DNS, the proxy / firewall (outbound HTTPS must be allowed) and that the ' +
+               "server's certificate is trusted here. Nothing was installed; the token was not used.")
+    }
+
+    # 0b. Python 3.9+ (the real interpreter path, not the py launcher or a Store
+    # alias). Missing on Windows: installed for this user, no administrator rights.
+    $PythonVersion = '3.14.11'
+    $PythonSha256 = @{   # python.org/ftp/python/3.14.11/python-3.14.11-<arch>.exe
+        amd64 = '6151191bc5710e215e92edd214056313415330105e563c8028b78054539dabae'
+        arm64 = '8cdefcf24ce2315a4c36d39a635fa89662d361abcf8a4f9409b45643d5e2742e'
+    }
+    $PythonHelp = ('install Python 3.9 or later yourself, then run this line again (the token is still unused): ' +
+                   'https://www.python.org/downloads/windows/ (tick "Add python.exe to PATH"), or ' +
+                   'winget install -e --id Python.Python.3.14 --scope user')
+
+    function Find-Python {
+        $Probe = 'import sys; print(sys.executable) if sys.version_info >= (3, 9) else sys.exit(1)'
+        $Candidates = @(@{ Exe = 'py'; Args = @('-3') }, @{ Exe = 'python'; Args = @() }, @{ Exe = 'python3'; Args = @() })
+        if ($OnWindows) {
+            # Installed but not on PATH (or installed a moment ago): the standard folders, newest first.
+            $Roots = @()
+            if ($env:LOCALAPPDATA) { $Roots += Join-Path $env:LOCALAPPDATA 'Programs\Python' }
+            if ($env:ProgramFiles) { $Roots += $env:ProgramFiles }
+            $Candidates += @($Roots | Get-ChildItem -Directory -Filter 'Python3*' -ErrorAction SilentlyContinue |
+                Sort-Object { [int]($_.Name -replace '\D', '') } -Descending |
+                ForEach-Object { @{ Exe = (Join-Path $_.FullName 'python.exe'); Args = @() } })
+        }
+        foreach ($Candidate in $Candidates) {
+            if (-not (Get-Command $Candidate.Exe -ErrorAction SilentlyContinue)) { continue }
+            $CandidateArgs = $Candidate.Args
+            $Found = Native { & $Candidate.Exe @CandidateArgs -I -c $Probe 2>$null } | Select-Object -Last 1
+            if ($LASTEXITCODE -eq 0 -and $Found -and (Test-Path -LiteralPath "$Found".Trim())) { return "$Found".Trim() }
         }
     }
-    if (-not $Py) { throw 'remote-agent: Python 3.9 or later not found (install it from python.org, then run this again)' }
+
+    function Install-Python {
+        Say "Python 3.9 or later not found: installing Python $PythonVersion for this user (AGENT_NO_AUTO_INSTALL=1 turns this off)"
+        if (Get-Command winget -ErrorAction SilentlyContinue) {
+            Native { winget install -e --id Python.Python.3.14 --scope user --silent --accept-package-agreements --accept-source-agreements | Out-Host }
+            if ($LASTEXITCODE -eq 0) { return }
+            Say "winget could not install it (exit $LASTEXITCODE); trying the installer from python.org"
+        }
+        $Arch = "$(Pick $env:PROCESSOR_ARCHITEW6432 $env:PROCESSOR_ARCHITECTURE)".ToLower()
+        if (-not $PythonSha256.ContainsKey($Arch)) { Say "no automatic Python install for this processor type ($Arch)"; return }
+        # A new folder under this user's TEMP; the file is run only if it is byte for byte the known release.
+        $Dir = Join-Path ([IO.Path]::GetTempPath()) ('remote-agent-' + [Guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Path $Dir | Out-Null
+        try {
+            $Exe = Join-Path $Dir "python-$PythonVersion-$Arch.exe"
+            Say "downloading https://www.python.org/ftp/python/$PythonVersion/python-$PythonVersion-$Arch.exe"
+            (New-Object System.Net.WebClient).DownloadFile("https://www.python.org/ftp/python/$PythonVersion/python-$PythonVersion-$Arch.exe", $Exe)
+            $Sum = (Get-FileHash -LiteralPath $Exe -Algorithm SHA256).Hash.ToLower()
+            if ($Sum -ne $PythonSha256[$Arch]) { Say "the download does not match the known Python $PythonVersion release (sha256 $Sum): not run"; return }
+            $Setup = Start-Process -FilePath $Exe -Wait -PassThru -ArgumentList @(
+                '/quiet', 'InstallAllUsers=0', 'InstallLauncherAllUsers=0', 'PrependPath=1',
+                'Include_launcher=1', 'Include_test=0', 'Include_doc=0')
+            if ($Setup.ExitCode -ne 0) { Say "the Python installer ended with code $($Setup.ExitCode)" }
+        } catch {
+            Say "automatic Python install failed: $($_.Exception.Message)"
+        } finally {
+            Remove-Item -LiteralPath $Dir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    $Py = Find-Python
+    if (-not $Py -and $OnWindows -and $env:AGENT_NO_AUTO_INSTALL -ne '1') {
+        Install-Python
+        # This session's PATH predates the install.
+        $env:Path = (@([Environment]::GetEnvironmentVariable('Path', 'Machine'),
+                       [Environment]::GetEnvironmentVariable('Path', 'User')) | Where-Object { $_ }) -join ';'
+        $Py = Find-Python
+        if ($Py) { Say "using Python at $Py" }
+    }
+    if (-not $Py) { throw "remote-agent: Python 3.9 or later not found - $PythonHelp" }
 
     $HomeDir = Pick $env:AGENT_HOME (Join-Path $HOME 'remote-agent')
     $KeyDir = Join-Path $HOME '.remote-agent'
@@ -163,7 +241,6 @@
 
     # 2. The agent script, verified against the server's version header.
     Say "downloading the agent script from $Server"
-    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
     $Client = New-Object System.Net.WebClient
     $Bytes = $Client.DownloadData("$Server/agent/script")
     $Want = "$($Client.ResponseHeaders['X-Agent-Script-Version'])".Trim()
@@ -233,5 +310,22 @@
     Say "scheduled task $TaskName registered and started (runs $When); log: $LogFile"
     Say "manage: Start-ScheduledTask | Stop-ScheduledTask | Get-ScheduledTaskInfo -TaskName $TaskName"
     Say "remove: Unregister-ScheduledTask -TaskName $TaskName -Confirm:`$false"
+
+    # Optional: switch queries run through this machine's OpenSSH client (8.4 or later).
+    $SshNote = $null
+    if (-not (Get-Command ssh -ErrorAction SilentlyContinue)) {
+        $SshNote = 'no OpenSSH client on this machine'
+    } else {
+        $SshVersion = Native { & ssh -V 2>&1 } | Out-String
+        if ($SshVersion -match 'OpenSSH\D*(\d+)\.(\d+)' -and
+                ([int]$Matches[1] -lt 8 -or ([int]$Matches[1] -eq 8 -and [int]$Matches[2] -lt 4))) {
+            $SshNote = "the OpenSSH client here is $($Matches[1]).$($Matches[2]), older than 8.4"
+        }
+    }
+    if ($SshNote) {
+        Say "note: ${SshNote}. The agent works (NetSight, ping); only switch queries over SSH need it."
+        Say '  to add a current client, from an administrator PowerShell: winget install -e --id Microsoft.OpenSSH.Preview'
+        Say '  or download it from https://github.com/PowerShell/Win32-OpenSSH/releases - then restart the task'
+    }
     Say 'done'
 }

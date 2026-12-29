@@ -607,6 +607,91 @@ Everything else (`/admin/agents`, `/api/agents*`) is Super Admin behind the
 normal Azure AD session. gunicorn runs `--threads 32` because each online
 agent parks one worker thread during its long-poll; `-w 1` stays mandatory.
 
+### Installing an agent on Windows
+
+> **Not yet verified on a real Windows machine.** The installer was written
+> from documentation. Its download, check, enrollment, update and stop paths
+> were run on macOS with PowerShell 7; the scheduled-task and folder-permission
+> steps were not. Use a Linux or macOS machine when one is available, and
+> report how the first Windows run goes.
+
+**You need:** Windows 10 / Server 2016 or later and outbound HTTPS to the
+Portal. Nothing to install by hand: the installer checks the rest.
+
+| Requirement | What the installer does |
+| ----------- | ----------------------- |
+| The Portal is reachable | Checked first. If not, it says so and stops; nothing is installed and the token stays usable |
+| Python 3.9 or later | Found on its own, also when it is not on `PATH`. **If missing, installed for that user** (no administrator rights): with `winget` when the machine has it, otherwise the official Python 3.14 installer from python.org, which is run only if it is byte for byte the known release |
+| OpenSSH client 8.4 or later | Needed **only for switch queries** (NetSight works without). Not installed automatically; the installer tells you at the end if it is missing or too old, with the command to add it |
+
+To install Python yourself instead, set `$env:AGENT_NO_AUTO_INSTALL='1';` in
+front of the line, and use one of:
+
+- <https://www.python.org/downloads/windows/> — tick *Add python.exe to PATH*
+- `winget install -e --id Python.Python.3.14 --scope user`
+
+For a newer OpenSSH client (administrator PowerShell): `winget install -e --id
+Microsoft.OpenSSH.Preview`, or <https://github.com/PowerShell/Win32-OpenSSH/releases>;
+then restart the agent's task.
+
+1. In the Portal: *Admin → Agents → New agent*. The token page shows a
+   **Windows** box with one line. The token is shown once, works once and
+   expires after 15 minutes.
+2. On the Windows machine, signed in as the user that will run the agent,
+   paste that line into PowerShell. It looks like this:
+
+   ```powershell
+   [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12; $env:AGENT_SERVER_URL='https://admin.example.com'; $env:AGENT_ENROLL_TOKEN='et_...'; $env:AGENT_NAME='site-a-win'; irm 'https://admin.example.com/agent/install.ps1' | iex
+   ```
+
+3. In the Portal the agent shows **online** within about 20 seconds. Use its
+   **Ping** button to check it answers.
+
+**When the agent runs.** By default it starts when that user logs on. For a
+server nobody logs on to, open PowerShell with *Run as administrator* and put
+`$env:AGENT_AT_STARTUP='1';` in front of the line: the agent then starts when
+Windows boots, under the same account, with no stored password. Without
+administrator rights that option refuses before the token is used.
+
+**What the installer does.**
+
+- Installs into `%USERPROFILE%\remote-agent`: `remote_agent.py`, `agent.env`
+  (settings, never the key) and `agent.log`. The key goes to
+  `%USERPROFILE%\.remote-agent\key-<name>`.
+- Makes both folders accessible only to that user, SYSTEM and Administrators,
+  and **stops before downloading anything or using the token** if it cannot.
+- Registers and starts the scheduled task `remote-agent-<name>`.
+
+**Give the agent its own folder.** The install folder may contain only the
+agent's files. Any other file, a subfolder or a link stops the install — so
+do not point `AGENT_HOME` at a folder that holds anything else.
+
+| If | Then |
+| -- | ---- |
+| "cannot reach …" | The machine cannot open the Portal's address: check the address, DNS, proxy / firewall, and that the Portal's certificate is trusted on this machine. Run the same line again afterwards |
+| "Python 3.9 or later not found" | The automatic install did not work (the lines above it say why). Install Python with one of the two ways above, open a new PowerShell, run the line again (same token if still within 15 minutes) |
+| "could not set up the scheduled task" | The agent is enrolled but not scheduled. Run the installer again from an administrator PowerShell with a **new** token (agent row → *enroll-token*), or start it by hand with the command it printed |
+| "enrollment failed" | The token expired or was already used: issue a new one |
+| "must hold only the agent" / "is a folder, a link or belongs to another account" | Remove the named item, or set `$env:AGENT_HOME` to an empty folder |
+| Agent never shows online | Read `%USERPROFILE%\remote-agent\agent.log` and `agent-supervisor.log` |
+
+**Manage it** (PowerShell): `Get-ScheduledTaskInfo -TaskName remote-agent-<name>`,
+`Stop-ScheduledTask` / `Start-ScheduledTask -TaskName remote-agent-<name>`.
+Stopping ends the agent at once; a task it was running is retried once by the
+Portal. **Remove it:** `Unregister-ScheduledTask -TaskName remote-agent-<name>
+-Confirm:$false`, delete the two folders, then delete the agent in the Portal.
+
+**Differences from macOS / Linux.** The key is a file protected by folder
+permissions, not kept in a system key store. Switch queries over SSH need
+OpenSSH 8.4 or later on the Windows machine. After an automatic update the
+agent restarts itself; you should then see one `pythonw.exe` and one
+`python.exe` for it, not more.
+
+**First run — please check and report:** the task is created without
+administrator rights (logon mode); the agent shows online and answers Ping;
+no console window appears; with `AGENT_AT_STARTUP=1` it comes back after a
+reboot with nobody logged on.
+
 ## TLS Manager — certbot integration
 
 The TLS Manager feature (`/tls/*`, admin-only) automates TLS certificate deployment onto Forcepoint NGFW engines. It can either:

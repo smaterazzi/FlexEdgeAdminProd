@@ -41,6 +41,7 @@
                 <button class="btn btn-outline-secondary" type="button" onclick="copyField('launch_windows', this)"><i class="bi bi-clipboard"></i> Copy</button>
             </div>
             <div class="form-text mb-3">
+                If Python is missing, the installer adds it for that user (no administrator rights).
                 To start it when Windows boots, with nobody logged on: run PowerShell as Administrator and put
                 <code>$env:AGENT_AT_STARTUP='1';</code> in front. The Windows installer has not been verified on a real machine yet.
             </div>
@@ -54,7 +55,7 @@
     </div>
 
     <p class="small text-muted">
-        The machine needs Python 3.9+ and outbound HTTPS to this server; no inbound port. The agent stores its key in the
+        The machine needs outbound HTTPS to this server and Python 3.9+ (installed automatically on Windows; on macOS / Linux the installer prints the command if it is missing); no inbound port. The agent stores its key in the
         macOS Keychain (or a private file in the user's profile) and binds to the hardware it first runs on — the <strong>Rebind</strong>
         action is for a hardware change, <strong>Revoke</strong> for a lost machine.
     </p>
