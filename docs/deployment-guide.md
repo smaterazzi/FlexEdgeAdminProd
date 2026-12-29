@@ -31,7 +31,14 @@ Works the same for all three deployment options.
 
 This creates the App Registration, enables ID tokens, creates a client secret, adds `openid`/`email`/`profile` permissions, grants admin consent, and writes `.env`. Requires Azure CLI (`az login`) and Application Administrator role.
 
-**Manual:** see [CLAUDE.md § Azure AD App Registration](../CLAUDE.md#azure-ad-app-registration).
+**Manual** (when the script cannot be used):
+
+1. Azure Portal → Entra ID → App Registrations → New Registration, name "FlexEdgeAdmin".
+2. Redirect URIs: `https://your-domain/auth/callback` **and** `https://your-domain/logged-out` (for local development the `http://localhost:8088/...` pair). The second one is where Microsoft sends the browser back after sign-out.
+3. Authentication → enable **ID tokens**.
+4. Certificates & Secrets → create a Client Secret (shown only once).
+5. API Permissions → add Microsoft Graph delegated `openid`, `email`, `profile` → Grant admin consent.
+6. Copy the Tenant ID, Client ID and Client Secret into `.env`.
 
 The resulting `.env` must contain `FLASK_SECRET_KEY`, `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET`.
 
@@ -563,7 +570,7 @@ The web UI sends a CSRF token in every form via the `<meta name="csrf-token">` i
 
 ## Remote agents
 
-Remote agents (see [RemoteAgents.md](RemoteAgents.md)) are customer-side Python
+Remote agents are customer-side Python
 processes that **dial out** to FlexEdgeAdmin; nothing inbound is ever opened on
 the customer's side. Four things the deployment must provide:
 
@@ -861,9 +868,9 @@ Empty result + new-flow: no certs issued yet — submit one at `/tls/letsencrypt
 The DHCP Manager (`/dhcp/*`, admin-only) lets operators define MAC-to-IP reservations on engines with the internal DHCP server enabled. The SMC REST API doesn't expose DHCP reservations, so the feature combines two storage layers:
 
 - **SMC Host elements** = source of truth (`Host.name`, `Host.address`, MAC stored in `Host.comment` via the marker `[flexedge:mac=aa:bb:cc:dd:ee:ff]`).
-- **Per-node SSH** = the deployment surface — Phase 4 will write `host { }` blocks into `/data/config/base/dhcp-server.conf` on each cluster node. Phase 1c (shipped) sets up the SSH credentials; Phase 1b reads `dhcpd.leases` from each node.
+- **Per-node SSH** = the deployment surface — Phase 4 writes `host { }` blocks into `/data/config/base/dhcp-server.conf` on each cluster node. Phase 1c (shipped) sets up the SSH credentials; Phase 1b reads `dhcpd.leases` from each node.
 
-**Phase status as of v2.2.0-dev:** scope discovery, reservation CRUD, SSH credentials, and lease viewer are live. Engine-side reservation push (Phase 4) lands once the [Phase 0 lab test](DHCP-Phase0-LabTest.md) confirms `dhcp-server.conf` survives policy operations on a real cluster.
+**Phase status as of v2.2.0-dev:** scope discovery, reservation CRUD, SSH credentials, the lease viewer and the engine-side reservation push (Phase 4) are live. On each deployment the push stays disabled until an administrator confirms the Phase 0 persistence test: that `dhcp-server.conf` survives a reboot and a policy upload on a real cluster.
 
 ### Operator workflow
 
@@ -883,8 +890,6 @@ The lease viewer (`/dhcp/scopes/<id>/leases`) carries a **Scan subnet** button n
 The button opens a small modal with three range options (Scope / Full subnet / Custom range). Anything bigger than /24 requires an explicit confirmation; hard cap at 4096 hosts (= /20). The scan runs in a background thread with a live progress bar + 10-line rolling log so big subnets don't block the page.
 
 **OUI vendor decoration.** Both the lease table and the discovered-host table show a vendor name alongside each MAC address (e.g. `00:50:56:… · VMware`). The OUI database is downloaded once from `$FEA_OUI_DB_URL` (default: maclookup.app JSON feed) and cached at `${FEA_OUI_DB_PATH:-<config dir>/oui.json}`. A **Refresh OUI DB** button on the scan picker keeps it current; record count and age are shown in the picker's status card.
-
-Full guide with the legend, filter buttons, and troubleshooting: [DHCP-SubnetScan.md](DHCP-SubnetScan.md).
 
 ### Summary view
 
@@ -953,8 +958,6 @@ It dumps the raw SMC interface JSON plus the walker's per-level decisions. If `d
 
 **Rule shown as "found in our records but missing from policy"** — admin removed it from Management Client. The credentials page surfaces a banner with **Recreate rule** button.
 
-For the per-phase test procedures, see [DHCP-Phase0-LabTest.md](DHCP-Phase0-LabTest.md), [DHCP-Phase1-Testing.md](DHCP-Phase1-Testing.md), and [DHCP-Phase3-Testing.md](DHCP-Phase3-Testing.md). For the subnet active-discovery scan, see [DHCP-SubnetScan.md](DHCP-SubnetScan.md).
-
 ---
 
 ## UI Features
@@ -985,7 +988,7 @@ The development repository may contain client-specific migration scripts and dat
 ./scripts/pack-release.sh --message "v2.1.0"    # Custom commit message
 ```
 
-The script builds a clean `./FlexEdgeAdminProd/` folder, sanitizes client data, runs a leak-detection scan, commits, and pushes to `https://github.com/smaterazzi/FlexEdgeAdminProd.git`. See [CLAUDE.md § Publishing & Release](../CLAUDE.md#publishing--release) for the full workflow.
+The script builds a clean `./FlexEdgeAdminProd/` folder, sanitizes client data, runs a leak-detection scan, commits, and pushes to `https://github.com/smaterazzi/FlexEdgeAdminProd.git`. The full workflow is described in the development repository.
 
 ---
 
