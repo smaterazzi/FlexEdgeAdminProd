@@ -49,6 +49,7 @@ class InterfaceInfo:
     zone: str = ""
     addresses: list[InterfaceAddress] = field(default_factory=list)
     lldp_mode: str = ""         # physical interface's LLDP mode (SMC >= 6.6); "" = unknown
+    comment: str = ""           # the interface's Comment in SMC — its name for operators
 
 
 @dataclass
@@ -148,6 +149,7 @@ def _walk_interfaces(engine) -> list[InterfaceInfo]:
                         zone=str(pi_data.get("zone_ref", "") or ""),
                         addresses=top_addrs,
                         lldp_mode=str(pi_data.get("lldp_mode", "") or ""),
+                        comment=str(pi_data.get("comment", "") or ""),
                     ))
                 # VLAN sub-interfaces. The SDK encodes the VLAN id INSIDE
                 # the entry's interface_id (e.g. "1.42") — there is no
@@ -180,6 +182,7 @@ def _walk_interfaces(engine) -> list[InterfaceInfo]:
                         zone=str(vlan.get("zone_ref", "") or ""),
                         addresses=_addresses_from_iface_payload(vlan),
                         lldp_mode=lldp_mode,   # LLDP is set on the physical parent
+                        comment=str(vlan.get("comment", "") or ""),
                     ))
             except Exception as exc:
                 log.debug("interface walk failed for one PI: %s", exc)
@@ -206,6 +209,7 @@ def _node_interfaces(all_ifaces: list[InterfaceInfo], nodeid: int) -> list[Inter
             zone=iface.zone,
             addresses=node_addrs,
             lldp_mode=iface.lldp_mode,
+            comment=iface.comment,
         ))
     return out
 

@@ -6,6 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [2.2.0-dev] - 2026-04-29 → 2026-07-22
 
+### Added — DHCP Scopes: export the devices of the selected interfaces to Excel (2026-12-29)
+
+- Tick the scopes you want on the DHCP Scopes page and press **Export devices**. You get one Excel file: a first sheet **Interfaces** listing the selected interfaces (subnet, pool, counts, last scans, and a link to each sheet), then **one sheet per interface** with every device known there.
+- Each device row merges what FlexEdge knows about that address: the DHCP lease (read from the firewalls at that moment), the reservation, the last subnet scan of the scope, and the scans run from Engines → Tools → Scan — with MAC, vendor, hostname, lease dates, open ports, and the switch / port / VLAN / PoE when Locate was run.
+- **The subnet scan of a scope is now remembered** (the hosts that answered, from the last scan), so hosts without a lease are in the file. Before, they were lost when you left the leases page. Scans run before this update are not stored — run **Scan subnet** once per scope.
+- The export never scans the network itself. When something is missing for an interface (no scan yet, firewall not reachable, no credentials) the **Notes** column of the first sheet says so.
+- With **Show all interfaces** on, interfaces without DHCP can be ticked too; their sheet lists what the engine scans found.
+- **Show all interfaces** now shows each interface's name (its Comment in SMC), like the DHCP scopes do. Press **Refresh from SMC** once if names are still missing.
+
 ### Added — DHCP Scopes: show all firewall interfaces (2026-12-29)
 
 - The DHCP Scopes page has a **Show all interfaces** switch, off by default. On, the list also shows every other interface of the Domain's firewalls — greyed, with zone and subnet — marked **No DHCP**, **DHCP on · not discovered** (run Discover for that engine), **Scope hidden** or **Unknown** when SMC could not be read.

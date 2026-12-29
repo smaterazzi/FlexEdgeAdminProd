@@ -57,7 +57,7 @@ def untracked_interfaces(domain, cfg: dict, *, shown: set, hidden: set,
     ``shown`` / ``hidden`` are sets of ``(engine_name, interface_id)`` of the
     tracked scopes the page shows / hides. Returns::
 
-        {"rows": [{engine_name, interface_id, zone, subnets, addresses, state}],
+        {"rows": [{engine_name, interface_id, label, zone, subnets, addresses, state}],
          "errors": ["<engine>: <reason>"], "engines": N,
          "cached": bool, "age_seconds": int | None}
     """
@@ -120,8 +120,15 @@ def untracked_interfaces(domain, cfg: dict, *, shown: set, hidden: set,
                 state = NOT_DISCOVERED
             else:
                 state = NO_DHCP
+            # label = the interface's Comment in SMC (what a tracked scope
+            # shows as its name). zone is SMC's zone reference — often an
+            # API link, not a name, so only a plain name is kept.
+            zone = iface.zone or ""
+            if "://" in zone:
+                zone = ""
             rows.append({"engine_name": name, "interface_id": label,
-                         "zone": iface.zone or "", "subnets": subnets,
+                         "label": getattr(iface, "comment", "") or "",
+                         "zone": zone, "subnets": subnets,
                          "addresses": addresses, "state": state})
         rows.sort(key=lambda r: _sort_key(r["interface_id"]))
         out["rows"].extend(rows)

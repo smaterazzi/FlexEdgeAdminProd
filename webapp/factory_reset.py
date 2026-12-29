@@ -47,7 +47,7 @@ from shared import paths as _paths
 from shared.paths import env_path
 from webapp.models import (
     ApiKey, Domain, DhcpActivityLog, DhcpDeployment, DhcpEngineCredential,
-    DhcpEngineSshAccess, DhcpReservation, DhcpScope,
+    DhcpEngineSshAccess, DhcpReservation, DhcpScanHost, DhcpScope,
     EmailOtpChallenge, EngineScanHost, EngineScanRecord, EngineSginfoCollection,
     EngineTerminalSession, FeatureBypassSetting, ManagedCertificate,
     OptimizationSubmission, PendingChange, PlatformLog,
@@ -212,6 +212,7 @@ _WIPE_ORDER: list[tuple[str, type[db.Model]]] = [
     # Children of DhcpScope
     ("dhcp_reservations", DhcpReservation),
     ("dhcp_deployments", DhcpDeployment),
+    ("dhcp_scan_hosts", DhcpScanHost),
     # Children of EngineScanRecord
     ("engine_scan_hosts", EngineScanHost),
     ("engine_scan_records", EngineScanRecord),

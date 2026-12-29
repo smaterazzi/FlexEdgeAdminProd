@@ -684,9 +684,39 @@ class DhcpScope(db.Model):
                                    lazy="dynamic", cascade="all, delete-orphan")
     deployments = db.relationship("DhcpDeployment", back_populates="scope",
                                   lazy="dynamic", cascade="all, delete-orphan")
+    scan_hosts = db.relationship("DhcpScanHost", back_populates="scope",
+                                 lazy="dynamic", cascade="all, delete-orphan")
 
     def __repr__(self):
         return f"<DhcpScope {self.engine_name!r}/{self.interface_id} {self.subnet_cidr}>"
+
+
+class DhcpScanHost(db.Model):
+    """A host that answered the scope's subnet scan (the LAST scan that
+    covered its IP).
+
+    The subnet scan of the leases viewer lives in memory for 15 minutes and
+    is consumed by one page render; this table keeps what it found so the
+    "export devices" workbook (webapp/dhcp_hosts_export.py) can include the
+    hosts with no lease. A new scan replaces the rows of the IPs it probed;
+    only responders (ICMP or ARP) are stored.
+    """
+    __tablename__ = "dhcp_scan_hosts"
+
+    id = db.Column(db.Integer, primary_key=True, autoincrement=True)
+    scope_id = db.Column(db.Integer, db.ForeignKey("dhcp_scopes.id", ondelete="CASCADE"),
+                         nullable=False, index=True)
+    ip = db.Column(db.String(45), nullable=False)
+    mac = db.Column(db.String(32), default="", nullable=False)
+    icmp_reply = db.Column(db.Boolean, default=False, nullable=False)
+    arp_reply = db.Column(db.Boolean, default=False, nullable=False)
+    scanned_at = db.Column(db.DateTime, default=_utcnow, nullable=False)
+
+    scope = db.relationship("DhcpScope", back_populates="scan_hosts")
+
+    __table_args__ = (
+        db.UniqueConstraint("scope_id", "ip", name="uq_dhcp_scan_host_scope_ip"),
+    )
 
 
 class DhcpReservation(db.Model):

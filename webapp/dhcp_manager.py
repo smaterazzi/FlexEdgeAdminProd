@@ -28,7 +28,7 @@ from pathlib import Path
 
 from flask import (
     Blueprint, render_template, request, redirect,
-    url_for, flash, session, current_app, jsonify, g,
+    url_for, flash, session, current_app, jsonify, g, Response,
 )
 
 from shared.db import db
@@ -863,6 +863,100 @@ def scopes_list():
                            domain_obj=domain_obj,
                            hidden_count=hidden_count, show_all=show_all,
                            show_interfaces=show_interfaces, iface_view=iface_view)
+
+
+@dhcp_bp.route("/scopes/export-devices", methods=["POST"])
+@admin_required
+def scopes_export_devices():
+    """Excel workbook of every known device on the selected interfaces:
+    a summary sheet + one sheet per interface (webapp/dhcp_hosts_export.py).
+
+    Form: ``scope_ids`` (tracked scopes) and ``ifaces`` (``engine|interface``
+    — rows of "Show all interfaces"). Only the active Domain's rows count:
+    a scope id of another Domain is dropped like an unknown one.
+    """
+    from webapp import dhcp_hosts_export, dhcp_interfaces
+    from shared.csv_safe import safe_filename
+    from shared.logging import audit
+    from shared.xlsx_writer import XLSX_MIMETYPE
+
+    back_args = {"show_all": "1" if request.form.get("show_all") == "1" else None,
+                 "interfaces": "1" if request.form.get("interfaces") == "1" else None}
+    back = url_for("dhcp.scopes_list", **back_args)
+    domain = getattr(g, "domain", None)
+    if domain is None:
+        flash("No active Domain — pick one first.", "warning")
+        return redirect(back)
+
+    scope_ids = []
+    for raw in request.form.getlist("scope_ids"):
+        try:
+            scope_ids.append(int(raw))
+        except ValueError:
+            continue
+    items = []
+    if scope_ids:
+        scopes = (DhcpScope.query
+                  .filter(DhcpScope.domain_id == domain.id, DhcpScope.id.in_(scope_ids))
+                  .order_by(DhcpScope.engine_name, DhcpScope.interface_id).all())
+        for s in scopes:
+            items.append({"engine_name": s.engine_name, "interface_id": s.interface_id,
+                          "scope": s, "label": s.interface_label or "",
+                          "dhcp": "Enabled" if s.enabled_in_flexedge else "Disabled"})
+    tracked = {(it["engine_name"], it["interface_id"]) for it in items}
+
+    # Interfaces that are not a tracked scope: re-read (cache) what they are
+    # — nothing about them is taken from the form but the two identifiers.
+    wanted = []
+    for raw in request.form.getlist("ifaces"):
+        engine, _, label = raw.partition("|")
+        if engine and label and (engine, label) not in tracked and (engine, label) not in wanted:
+            wanted.append((engine, label))
+    if wanted:
+        known = {}
+        try:
+            view = dhcp_interfaces.untracked_interfaces(
+                domain, _smc_cfg_dict(domain), shown=set(), hidden=set())
+            known = {(r["engine_name"], r["interface_id"]): r for r in view["rows"]}
+        except Exception:                                     # noqa: BLE001
+            log.exception("export devices: interface list")
+        labels = {dhcp_interfaces.NO_DHCP: "No DHCP",
+                  dhcp_interfaces.NOT_DISCOVERED: "DHCP on, not discovered",
+                  dhcp_interfaces.UNKNOWN: "Unknown"}
+        for engine, label in wanted:
+            r = known.get((engine, label))
+            if r is None:
+                continue                     # not an interface of this Domain
+            items.append({"engine_name": engine, "interface_id": label, "scope": None,
+                          "label": r.get("label") or r.get("zone", ""),
+                          "subnets": r.get("subnets") or [],
+                          "dhcp": labels.get(r.get("state"), "Not tracked")})
+
+    if not items:
+        flash("Select at least one scope to export.", "warning")
+        return redirect(back)
+    if len(items) > dhcp_hosts_export.MAX_INTERFACES:
+        flash(f"Too many interfaces selected ({len(items)}) — export at most "
+              f"{dhcp_hosts_export.MAX_INTERFACES} at a time.", "warning")
+        return redirect(back)
+
+    try:
+        out = dhcp_hosts_export.build_export(domain, items)
+    except Exception as exc:                                  # noqa: BLE001
+        log.exception("export devices failed")
+        audit("dhcp", "scopes.export_devices", status="error",
+              target=f"domain={domain.id}", detail=f"{type(exc).__name__}: {exc}")
+        flash(f"The export failed: {type(exc).__name__}: {exc}", "danger")
+        return redirect(back)
+
+    audit("dhcp", "scopes.export_devices", target=f"domain={domain.id}",
+          detail=(f"interfaces={out['interfaces']} devices={out['devices']} "
+                  f"notes={out['notes']}"))
+    fname = safe_filename(
+        f"dhcp-devices-{domain.slug}-{datetime.now():%Y%m%d-%H%M}.xlsx",
+        default="dhcp-devices.xlsx")
+    return Response(out["data"], mimetype=XLSX_MIMETYPE,
+                    headers={"Content-Disposition": f'attachment; filename="{fname}"'})
 
 
 @dhcp_bp.route("/scopes/discover", methods=["POST"])
@@ -2051,6 +2145,10 @@ def scope_leases(scope_id):
                     f"duration={scan_report.duration_ms}ms "
                     f"via node{scan_report.source_node_index}",
                 )
+                # Keep what the scan found: the report itself is consumed
+                # by this render, and "Export devices" needs the hosts.
+                from webapp import dhcp_hosts_export
+                dhcp_hosts_export.store_scan(scope, scan_report)
 
     # Phase B.2: scope.domain_id (populated by Phase B.1 backfill) is
     # the canonical scope FK. tenant_id stays populated until B.3.

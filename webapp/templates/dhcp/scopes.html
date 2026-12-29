@@ -102,6 +102,23 @@
         <i class="bi bi-arrow-clockwise"></i> Refresh from SMC
       </a>
       {% endif %}
+      {# Export devices: one Excel workbook for the ticked rows — a summary
+         sheet + one sheet per interface. A standalone form (the rows carry
+         their own delete forms, so the table cannot sit inside one); the
+         row checkboxes join it through the HTML form= attribute. #}
+      {% if scopes or _iface_rows %}
+      <form method="post" action="{{ url_for('dhcp.scopes_export_devices') }}"
+            id="export-devices-form" class="d-inline">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        {% if show_all %}<input type="hidden" name="show_all" value="1">{% endif %}
+        {% if show_interfaces %}<input type="hidden" name="interfaces" value="1">{% endif %}
+        <button type="submit" class="btn btn-sm btn-outline-success" id="export-devices-btn" disabled
+                title="Excel file: a summary sheet of the selected interfaces + one sheet per interface with every known device (leases, reservations, last subnet scan, engine scans). Reads the current leases from the firewalls, so it can take a moment.">
+          <i class="bi bi-file-earmark-excel"></i> Export devices
+          <span class="badge text-bg-light ms-1" id="export-devices-count">0</span>
+        </button>
+      </form>
+      {% endif %}
       {% if show_all %}
       <a href="{{ url_for('dhcp.scopes_list', interfaces=1 if show_interfaces else none) }}" class="btn btn-sm btn-outline-secondary"
          title="Hide scopes whose engine has no fully-verified SSH credentials.">
@@ -137,6 +154,10 @@
     <table class="table table-hover mb-0 sortable-table">
       <thead>
         <tr>
+          <th style="width:32px" data-no-sort>
+            <input type="checkbox" class="form-check-input" id="export-select-all"
+                   title="Select every row shown, for Export devices">
+          </th>
           <th>Engine</th><th>Interface</th><th>Subnet</th>
           <th data-sort-type="ip">Pool</th><th>{{ 'DHCP' if show_interfaces else 'Enabled' }}</th><th>Last synced</th>
           <th data-no-sort></th>
@@ -145,6 +166,8 @@
       <tbody>
         {% for s in scopes %}
         <tr>
+          <td><input type="checkbox" class="form-check-input export-pick" form="export-devices-form"
+                     name="scope_ids" value="{{ s.id }}" aria-label="Select for export"></td>
           <td>{{ s.engine_name }}</td>
           <td>{{ s.interface_id }}{% if s.interface_label %} <small class="text-muted">— {{ s.interface_label }}</small>{% endif %}</td>
           <td><code>{{ s.subnet_cidr }}</code></td>
@@ -177,8 +200,11 @@
         {# Interfaces that are not a tracked scope ("Show all interfaces"). #}
         {% for r in _iface_rows %}
         <tr class="iface-row text-muted" data-iface-state="{{ r.state }}">
+          <td>{% if r.state != 'hidden_scope' %}<input type="checkbox" class="form-check-input export-pick"
+                     form="export-devices-form" name="ifaces"
+                     value="{{ r.engine_name }}|{{ r.interface_id }}" aria-label="Select for export">{% endif %}</td>
           <td>{{ r.engine_name }}</td>
-          <td>{{ r.interface_id }}{% if r.zone %} <small class="text-muted">— {{ r.zone }}</small>{% endif %}</td>
+          <td>{{ r.interface_id }}{% if r.label or r.zone %} <small class="text-muted">— {{ r.label or r.zone }}</small>{% endif %}</td>
           <td data-sort-value="{{ r.subnets[0] if r.subnets else '' }}">
             {% for n in r.subnets %}<code title="{{ r.addresses|join(', ') }}">{{ n }}</code>{% if not loop.last %} {% endif %}{% else %}<span title="No IP address on this interface">—</span>{% endfor %}
           </td>
@@ -227,6 +253,32 @@
 
 {% block extra_js %}
 <script>
+// Export devices: count the ticked rows, enable the button, select-all
+// (only rows the search box has not hidden).
+document.addEventListener('DOMContentLoaded', () => {
+  const btn = document.getElementById('export-devices-btn');
+  if (!btn) return;
+  const count = document.getElementById('export-devices-count');
+  const all = document.getElementById('export-select-all');
+  const picks = () => Array.from(document.querySelectorAll('.export-pick'));
+  const shown = cb => {
+    const row = cb.closest('tr');
+    return !row.hidden && (!window.FERowFilter || window.FERowFilter.visible(row));
+  };
+  const update = () => {
+    const n = picks().filter(cb => cb.checked).length;
+    count.textContent = n;
+    btn.disabled = n === 0;
+  };
+  document.addEventListener('change', ev => {
+    if (ev.target === all) {
+      picks().forEach(cb => { cb.checked = all.checked && shown(cb); });
+    }
+    if (ev.target === all || ev.target.classList.contains('export-pick')) update();
+  });
+  update();
+});
+
 document.addEventListener('DOMContentLoaded', () => {
   const tenantIdEl = document.getElementById('active-tenant-id');
   const keyIdEl    = document.getElementById('active-api-key-id');

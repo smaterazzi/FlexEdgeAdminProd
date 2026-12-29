@@ -151,6 +151,7 @@ def _iface_to_dict(i: InterfaceInfo) -> dict:
             for a in (i.addresses or [])
         ],
         "lldp_mode": i.lldp_mode,
+        "comment": getattr(i, "comment", "") or "",
     }
 
 
@@ -178,6 +179,7 @@ def _project_iface(d: dict) -> InterfaceInfo:
             ) for a in (d.get("addresses") or [])
         ],
         lldp_mode=d.get("lldp_mode", "") or "",
+        comment=d.get("comment", "") or "",
     )
 
 

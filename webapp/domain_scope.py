@@ -61,6 +61,7 @@ DOMAIN_SCOPED_MODELS: dict[str, str] = {
     # only through a parent
     "DhcpReservation": "scope.domain_id",
     "DhcpDeployment": "scope.domain_id",
+    "DhcpScanHost": "scope.domain_id",
     "TLSDeploymentLog": "deployment.domain_id",
     "CertExpirationNotification": "certificate.domain_id",
     "EngineScanHost": "scan.domain_id",

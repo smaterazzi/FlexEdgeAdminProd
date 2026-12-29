@@ -54,7 +54,7 @@ from dataclasses import dataclass, field
 from shared.db import db
 from webapp.models import (
     CertExpirationNotification, DhcpActivityLog, DhcpDeployment,
-    DhcpEngineCredential, DhcpEngineSshAccess, DhcpReservation, DhcpScope,
+    DhcpEngineCredential, DhcpEngineSshAccess, DhcpReservation, DhcpScanHost, DhcpScope,
     Domain, DomainCertPattern, EngineScanHost, EngineScanRecord,
     EngineSginfoCollection, EngineTerminalSession, FeatureBypassSetting,
     ManagedCertificate, OptimizationSubmission, PendingChange, PlatformLog,
@@ -134,6 +134,9 @@ def purge_domain(domain: Domain) -> PurgeReport:
         report.rows_deleted["dhcp_reservations"] = _bulk_delete(
             DhcpReservation.query.filter(
                 DhcpReservation.scope_id.in_(scope_ids))) if scope_ids else 0
+        report.rows_deleted["dhcp_scan_hosts"] = _bulk_delete(
+            DhcpScanHost.query.filter(
+                DhcpScanHost.scope_id.in_(scope_ids))) if scope_ids else 0
         report.rows_deleted["dhcp_deployments"] = _bulk_delete(
             DhcpDeployment.query.filter(
                 DhcpDeployment.scope_id.in_(scope_ids))) if scope_ids else 0
