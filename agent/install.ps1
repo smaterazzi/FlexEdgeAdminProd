@@ -14,7 +14,9 @@
 #   AGENT_ENROLL_TOKEN   the ONE-TIME enrollment token (valid 15 min, single use).
 #                        Redeemed on this machine; the key goes into
 #                        %USERPROFILE%\.remote-agent\key-<name>, never into
-#                        agent.env or the scheduled task.
+#                        agent.env or the scheduled task. That folder and the
+#                        install dir are restricted to this user, SYSTEM and
+#                        Administrators; the install stops if they cannot be.
 #   AGENT_NAME           agent label (default: the computer name)
 #   AGENT_HOME           install dir (default %USERPROFILE%\remote-agent)
 #   AGENT_AT_STARTUP     1 = start when Windows boots, with nobody logged on
@@ -87,6 +89,19 @@
     $Script = Join-Path $HomeDir 'remote_agent.py'
     $EnvFile = Join-Path $HomeDir 'agent.env'
     $LogFile = Join-Path $HomeDir 'agent.log'
+    # Windows has no file modes: the key is private only inside a folder
+    # protected below, so a key file anywhere else is refused.
+    if ($OnWindows -and $env:AGENT_KEY_FILE) {
+        $KeyPath = [IO.Path]::GetFullPath($env:AGENT_KEY_FILE)
+        $Inside = $false
+        foreach ($Root in @($HomeDir, (Resolve-Path -LiteralPath $KeyDir).Path)) {
+            $Prefix = $Root.TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
+            if ($KeyPath.StartsWith($Prefix, [StringComparison]::OrdinalIgnoreCase)) { $Inside = $true }
+        }
+        if (-not $Inside) {
+            throw "remote-agent: AGENT_KEY_FILE must be inside $KeyDir or $HomeDir on Windows (or leave it unset)"
+        }
+    }
 
     # An agent already installed under this name: stop it before replacing its script.
     if ($OnWindows -and (Get-Command Get-ScheduledTask -ErrorAction SilentlyContinue) -and
@@ -95,11 +110,36 @@
         Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
     }
 
-    # 1. Only this user may read the install dir and the key dir.
+    # 1. Only this user, SYSTEM and Administrators may touch the install dir
+    # (it holds the script the task runs) and the key dir. Checked, not
+    # assumed: the install stops here - before the download and before the
+    # token is used - when that cannot be guaranteed.
     if ($OnWindows) {
+        $Allowed = @($Sid, 'S-1-5-18', 'S-1-5-32-544')
+        $SidType = [Security.Principal.SecurityIdentifier]
         foreach ($Dir in @($HomeDir, $KeyDir)) {
-            Native { icacls $Dir /inheritance:r /grant:r "*${Sid}:(OI)(CI)F" /T /Q } | Out-Null
-            if ($LASTEXITCODE -ne 0) { Say "warning: could not restrict access to $Dir (icacls exit $LASTEXITCODE)" }
+            $Owner = (Get-Acl -LiteralPath $Dir).GetOwner($SidType).Value
+            if ($Allowed -notcontains $Owner) {
+                throw "remote-agent: $Dir belongs to another account ($Owner); remove it or choose another AGENT_HOME"
+            }
+            $Grants = @($Allowed | ForEach-Object { "*${_}:(OI)(CI)F" })
+            Native { icacls $Dir /inheritance:r /grant:r @Grants /Q } | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "remote-agent: could not restrict access to $Dir (icacls exit $LASTEXITCODE)" }
+            # Entries left for anybody else (set by hand on an existing folder) are removed, then re-checked.
+            foreach ($Pass in 1, 2) {
+                $Acl = Get-Acl -LiteralPath $Dir
+                $Others = @($Acl.GetAccessRules($true, $true, $SidType) |
+                    ForEach-Object { $_.IdentityReference.Value } |
+                    Where-Object { $Allowed -notcontains $_ } | Select-Object -Unique)
+                if ($Acl.AreAccessRulesProtected -and $Others.Count -eq 0) { break }
+                if ($Pass -eq 2) { throw "remote-agent: could not restrict access to $Dir (still open to: $($Others -join ', '))" }
+                foreach ($Other in $Others) { Native { icacls $Dir /remove "*$Other" /Q } | Out-Null }
+            }
+            # Files already there (an earlier install) take the folder's permissions.
+            if (Get-ChildItem -LiteralPath $Dir -Force | Select-Object -First 1) {
+                Native { icacls (Join-Path $Dir '*') /reset /T /Q } | Out-Null
+                if ($LASTEXITCODE -ne 0) { throw "remote-agent: could not reset permissions inside $Dir (icacls exit $LASTEXITCODE)" }
+            }
         }
     }
 
