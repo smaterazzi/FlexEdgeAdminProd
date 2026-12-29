@@ -75,7 +75,7 @@
                              @{ Exe = 'python3'; Args = @() })) {
         if (-not (Get-Command $Candidate.Exe -ErrorAction SilentlyContinue)) { continue }
         $CandidateArgs = $Candidate.Args
-        $Found = Native { & $Candidate.Exe @CandidateArgs -c $Probe 2>$null } | Select-Object -Last 1
+        $Found = Native { & $Candidate.Exe @CandidateArgs -I -c $Probe 2>$null } | Select-Object -Last 1
         if ($LASTEXITCODE -eq 0 -and $Found -and (Test-Path -LiteralPath "$Found".Trim())) {
             $Py = "$Found".Trim(); break
         }
@@ -92,15 +92,16 @@
     # Windows has no file modes: the key is private only inside a folder
     # protected below, so a key file anywhere else is refused.
     if ($OnWindows -and $env:AGENT_KEY_FILE) {
+        # Directly in one of the two folders (no subfolder), and from here on
+        # the exact path that was checked is the one used.
         $KeyPath = [IO.Path]::GetFullPath($env:AGENT_KEY_FILE)
-        $Inside = $false
-        foreach ($Root in @($HomeDir, (Resolve-Path -LiteralPath $KeyDir).Path)) {
-            $Prefix = $Root.TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
-            if ($KeyPath.StartsWith($Prefix, [StringComparison]::OrdinalIgnoreCase)) { $Inside = $true }
+        $KeyParent = [IO.Path]::GetDirectoryName($KeyPath)
+        $Roots = @($HomeDir, (Resolve-Path -LiteralPath $KeyDir).Path) | ForEach-Object { $_.TrimEnd('\', '/') }
+        if (-not [IO.Path]::IsPathRooted($env:AGENT_KEY_FILE) -or
+                -not ($Roots | Where-Object { $_ -ieq $KeyParent })) {
+            throw "remote-agent: AGENT_KEY_FILE must be a full path directly in $KeyDir or $HomeDir on Windows (or leave it unset)"
         }
-        if (-not $Inside) {
-            throw "remote-agent: AGENT_KEY_FILE must be inside $KeyDir or $HomeDir on Windows (or leave it unset)"
-        }
+        $env:AGENT_KEY_FILE = $KeyPath
     }
 
     # An agent already installed under this name: stop it before replacing its script.
@@ -117,7 +118,12 @@
     if ($OnWindows) {
         $Allowed = @($Sid, 'S-1-5-18', 'S-1-5-32-544')
         $SidType = [Security.Principal.SecurityIdentifier]
+        $Link = [IO.FileAttributes]::ReparsePoint
+        $AgentFiles = '^(remote_agent\.py(\.new)?|agent\.env|agent(-supervisor)?\.log(\.\d+)?)$'
         foreach ($Dir in @($HomeDir, $KeyDir)) {
+            if ((Get-Item -LiteralPath $Dir -Force).Attributes -band $Link) {
+                throw "remote-agent: $Dir is a link; use a real folder"
+            }
             $Owner = (Get-Acl -LiteralPath $Dir).GetOwner($SidType).Value
             if ($Allowed -notcontains $Owner) {
                 throw "remote-agent: $Dir belongs to another account ($Owner); remove it or choose another AGENT_HOME"
@@ -135,12 +141,24 @@
                 if ($Pass -eq 2) { throw "remote-agent: could not restrict access to $Dir (still open to: $($Others -join ', '))" }
                 foreach ($Other in $Others) { Native { icacls $Dir /remove "*$Other" /Q } | Out-Null }
             }
-            # Files already there (an earlier install) take the folder's permissions.
-            if (Get-ChildItem -LiteralPath $Dir -Force | Select-Object -First 1) {
-                Native { icacls (Join-Path $Dir '*') /reset /T /Q } | Out-Null
-                if ($LASTEXITCODE -ne 0) { throw "remote-agent: could not reset permissions inside $Dir (icacls exit $LASTEXITCODE)" }
+            # What was in the folder before it was locked is not trusted: only
+            # plain files owned by a trusted account, and in the install dir only
+            # the agent's own files (anything else could be loaded as code).
+            # Each takes the folder's permissions - one by one, never following a link.
+            foreach ($Item in @(Get-ChildItem -LiteralPath $Dir -Force)) {
+                $ItemOwner = (Get-Acl -LiteralPath $Item.FullName).GetOwner($SidType).Value
+                if ($Item.PSIsContainer -or ($Item.Attributes -band $Link) -or ($Allowed -notcontains $ItemOwner)) {
+                    throw "remote-agent: $($Item.FullName) is a folder, a link or belongs to another account; remove it and run this again"
+                }
+                if ($Dir -eq $HomeDir -and $Item.Name -notmatch $AgentFiles) {
+                    throw "remote-agent: $Dir must hold only the agent, found $($Item.Name); remove it or choose another AGENT_HOME"
+                }
+                Native { icacls $Item.FullName /reset /L /Q } | Out-Null
+                if ($LASTEXITCODE -ne 0) { throw "remote-agent: could not reset permissions of $($Item.FullName) (icacls exit $LASTEXITCODE)" }
             }
         }
+        # The script and the settings are always written as new files.
+        Remove-Item -LiteralPath $Script, "$Script.new", $EnvFile -Force -ErrorAction SilentlyContinue
     }
 
     # 2. The agent script, verified against the server's version header.
@@ -154,7 +172,7 @@
     if (-not $Want -or $Want -ne $Got) { throw "remote-agent: script version mismatch (header $Want, sha256 $Got)" }
     $Tmp = "$Script.new"
     [IO.File]::WriteAllBytes($Tmp, $Bytes)
-    Native { & $Py -m py_compile $Tmp }
+    Native { & $Py -I -c "import sys; compile(open(sys.argv[1], 'rb').read(), sys.argv[1], 'exec')" $Tmp }
     if ($LASTEXITCODE -ne 0) { Remove-Item -LiteralPath $Tmp -Force; throw 'remote-agent: the downloaded script does not compile' }
     Move-Item -LiteralPath $Tmp -Destination $Script -Force
     Say "agent script $Got installed in $HomeDir"

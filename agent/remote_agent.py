@@ -339,7 +339,8 @@ def save_key(name, key, runner=None) -> str:
                 return "keychain"
             LOG.warning("keychain store failed (%s); using a file", (out.stderr or "").strip()[:200])
         except (OSError, subprocess.SubprocessError) as exc:
-            LOG.warning("keychain unavailable (%s); using a file", exc)
+            # Never str(exc): a timeout's message quotes the command, key included.
+            LOG.warning("keychain unavailable (%s); using a file", type(exc).__name__)
     path = key_file_path(name)
     os.makedirs(os.path.dirname(path) or ".", mode=0o700, exist_ok=True)
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)

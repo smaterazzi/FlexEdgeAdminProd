@@ -10,7 +10,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 - The enrollment-token page has a third box, **Windows**: one line to paste in PowerShell. It downloads and checks the agent, enrolls it, and registers a scheduled task that starts the agent when that user logs on — or when Windows boots, with `AGENT_AT_STARTUP=1` from an administrator PowerShell.
 - On Windows the agent now restarts itself correctly after an automatic update, logs to a file and opens no window.
-- The installer makes the agent's folders readable only by that user, SYSTEM and Administrators, and stops — before downloading anything or using the token — if it cannot.
+- The installer makes the agent's folders readable only by that user, SYSTEM and Administrators, and stops — before downloading anything or using the token — if it cannot. The install folder must contain only the agent: other files, subfolders or links stop the install.
+- macOS agents: when the Keychain does not answer, the agent's key is no longer written to its log.
 - **Nobody has run it on a real Windows machine yet.** The download, enrollment, update and stop paths were run on macOS with PowerShell 7; the scheduled-task step was not. Use Linux or macOS when you can; the first-run checklist is in docs/RemoteAgents.md § Windows.
 - macOS and Linux agents are unchanged. Agents already installed update themselves to the new script as usual.
 
